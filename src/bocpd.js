@@ -238,20 +238,30 @@ export class BOCPDModel {
   }
 
   /**
-   * Project multi-step price forecast for horizons in 5-min steps
-   * e.g., steps = [1 (5m), 3 (15m), 4 (20m), 6 (30m), 12 (60m)]
+   * Project multi-step price forecast for horizon specs:
+   *   [{ key: '5m', steps: 1 }, { key: '15m', steps: 3 }, ..., { key: 'eod', steps: 42 }]
+   * Also supports legacy numeric array [1, 3, 6, 12].
    */
-  forecast(currentPrice, stepsList = [1, 3, 4, 6, 12]) {
+  forecast(currentPrice, horizons = [1, 3, 6, 12]) {
     const last = this.history[this.history.length - 1];
     if (!last) return {};
     const out = {};
-    for (const k of stepsList) {
-      const logRetK = last.predMean * k;
+    const driftDecay = 0.97;
+
+    for (const item of horizons) {
+      const key = typeof item === 'object' ? item.key : item;
+      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+      // Smoothly damp drift accumulation at long horizons (e.g. EOD) while keeping
+      // short horizons (+5m..+60m) nearly linear; std scales with sqrt(k).
+      const effDriftK = (1 - Math.pow(driftDecay, k)) / (1 - driftDecay);
+      const logRetK = last.predMean * effDriftK;
       const logStdK = last.predStd * Math.sqrt(k);
       const meanPrice = currentPrice * Math.exp(logRetK);
-      out[k] = {
+      out[key] = {
+        key,
         steps: k,
         minutes: k * 5,
+        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
         price: meanPrice,
         upper1: currentPrice * Math.exp(logRetK + logStdK),
         lower1: currentPrice * Math.exp(logRetK - logStdK),

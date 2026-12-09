@@ -2,8 +2,8 @@
  * High-DPI HTML5 Canvas chart with synchronized two-pane layout:
  * - Upper pane: Historical Actual Price, Past Predicted Price overlay with error
  *   stems/ribbon, BOCPD +/- 1 sigma and 2 sigma uncertainty cones, multi-model
- *   forecasts (+5, +15, +20, +30, +60m), regime shifts, and Correct/Incorrect markers.
- * - Lower pane: Historical Prediction Error bars (Actual - Predicted %) aligned
+ *   forecasts (+5m, +15m, +30m, +60m, EOD), regime shifts, and outcome markers.
+ * - Lower pane: Historical Directional Edge bars (d * r %) aligned
  *   directly under each historical bar.
  */
 
@@ -69,8 +69,10 @@ export class StockForecastChart {
       ensembleForecast,
       regimeShiftIndices = [],
       scoredMarkers = [],
-      historicalErrors = [], // [{ barIdx, originIdx, side, predPrice, actualPrice, diffDollar, diffPct, directionalEdgePct, asymLossPct, outcomeType, correct }]
-      errorHorizonMin = 15,
+      historicalErrors = [], // [{ barIdx, originIdx, originPrice, originTime, side, predPrice, actualPrice, diffDollar, diffPct, directionalEdgePct, asymLossPct, outcomeType, correct }]
+      errorHorizonKey = '15m',
+      errorHorizonLabel = '+15m',
+      eodMeta = null, // { subLabel, cardLabel, steps }
       sideFilter = 'both', // 'both' | 'long' | 'short'
       visibleHistory = 78,
     } = state;
@@ -105,9 +107,15 @@ export class StockForecastChart {
 
     const startIdx = Math.max(0, bars.length - visibleHistory);
     const histBars = bars.slice(startIdx);
-    const futureSteps = 12; // +60 mins (12 * 5m)
+    const futureSteps = 16; // +5m(1), +15m(3), +30m(6), +60m(12), EOD(16)
     const totalSlots = histBars.length + futureSteps;
-    const horizons = [1, 3, 4, 6, 12];
+    const plotHorizons = [
+      { key: '5m', offset: 1, label: '+5m' },
+      { key: '15m', offset: 3, label: '+15m' },
+      { key: '30m', offset: 6, label: '+30m' },
+      { key: '60m', offset: 12, label: '+60m' },
+      { key: 'eod', offset: 16, label: 'EOD' },
+    ];
 
     // Map visible historical errors by absolute barIdx
     const errByAbsIdx = new Map();
@@ -132,16 +140,16 @@ export class StockForecastChart {
         if (e.predPrice > maxP) maxP = e.predPrice;
       }
     }
-    for (const k of horizons) {
-      if (this.visibility.bocpd && bocpdForecast?.[k]) {
-        minP = Math.min(minP, bocpdForecast[k].lower2);
-        maxP = Math.max(maxP, bocpdForecast[k].upper2);
+    for (const h of plotHorizons) {
+      if (this.visibility.bocpd && bocpdForecast?.[h.key]) {
+        minP = Math.min(minP, bocpdForecast[h.key].lower2);
+        maxP = Math.max(maxP, bocpdForecast[h.key].upper2);
       }
       const activeFcs = [
-        this.visibility.ema ? emaForecast?.[k] : null,
-        this.visibility.ar1 ? ar1Forecast?.[k] : null,
-        this.visibility.orderFlow ? orderFlowForecast?.[k] : null,
-        this.visibility.ensemble ? ensembleForecast?.[k] : null,
+        this.visibility.ema ? emaForecast?.[h.key] : null,
+        this.visibility.ar1 ? ar1Forecast?.[h.key] : null,
+        this.visibility.orderFlow ? orderFlowForecast?.[h.key] : null,
+        this.visibility.ensemble ? ensembleForecast?.[h.key] : null,
       ];
       for (const fc of activeFcs) {
         if (fc) {
@@ -187,12 +195,14 @@ export class StockForecastChart {
       ctx.fillText(`$${p.toFixed(2)}`, pad.left + plotW + 10, y + 3.5);
     }
 
-    // Subtle vertical horizon guide lines (+15m, +30m, +60m)
+    // Subtle vertical horizon guide lines (+15m, +30m, +60m, EOD)
     ctx.save();
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.07)';
-    ctx.lineWidth = 1;
-    for (const k of [3, 6, 12]) {
-      const hx = xForSlot(nowSlot + k);
+    for (const offset of [3, 6, 12, 16]) {
+      const hx = xForSlot(nowSlot + offset);
+      ctx.strokeStyle = offset === 16 ? 'rgba(34, 211, 238, 0.22)' : 'rgba(148, 163, 184, 0.07)';
+      ctx.lineWidth = 1;
+      if (offset === 16) ctx.setLineDash([3, 3]);
+      else ctx.setLineDash([]);
       ctx.beginPath();
       ctx.moveTo(hx, priceTop);
       ctx.lineTo(hx, priceBottom);
@@ -265,10 +275,10 @@ export class StockForecastChart {
     // BOCPD Uncertainty Cones (+/- 2 sigma, +/- 1 sigma)
     if (this.visibility.bocpd && lastBar && bocpdForecast) {
       const conePts = [{ slot: nowSlot, u2: lastBar.close, l2: lastBar.close, u1: lastBar.close, l1: lastBar.close }];
-      for (const k of horizons) {
-        const bf = bocpdForecast[k];
+      for (const h of plotHorizons) {
+        const bf = bocpdForecast[h.key];
         if (bf) {
-          conePts.push({ slot: nowSlot + k, u2: bf.upper2, l2: bf.lower2, u1: bf.upper1, l1: bf.lower1 });
+          conePts.push({ slot: nowSlot + h.offset, u2: bf.upper2, l2: bf.lower2, u1: bf.upper1, l1: bf.lower1 });
         }
       }
 
@@ -463,7 +473,7 @@ export class StockForecastChart {
       }
     }
 
-    // Forecast trajectories (+5, +15, +20, +30, +60m)
+    // Forecast trajectories (+5m, +15m, +30m, +60m, EOD)
     const drawForecastLine = (fcMap, color, dashed = false, lineWidth = 2, glow = false) => {
       if (!fcMap || !lastBar) return;
       ctx.save();
@@ -478,21 +488,21 @@ export class StockForecastChart {
       }
       ctx.beginPath();
       ctx.moveTo(nowX, yForPrice(lastBar.close));
-      for (const k of horizons) {
-        if (fcMap[k]) {
-          ctx.lineTo(xForSlot(nowSlot + k), yForPrice(fcMap[k].price));
+      for (const h of plotHorizons) {
+        if (fcMap[h.key]) {
+          ctx.lineTo(xForSlot(nowSlot + h.offset), yForPrice(fcMap[h.key].price));
         }
       }
       ctx.stroke();
 
       ctx.shadowBlur = 0;
       ctx.setLineDash([]);
-      for (const k of horizons) {
-        if (fcMap[k]) {
-          const x = xForSlot(nowSlot + k);
-          const y = yForPrice(fcMap[k].price);
+      for (const h of plotHorizons) {
+        if (fcMap[h.key]) {
+          const x = xForSlot(nowSlot + h.offset);
+          const y = yForPrice(fcMap[h.key].price);
           ctx.beginPath();
-          ctx.arc(x, y, glow ? 3.8 : 2.8, 0, Math.PI * 2);
+          ctx.arc(x, y, glow ? (h.key === 'eod' ? 4.4 : 3.8) : 2.8, 0, Math.PI * 2);
           ctx.fillStyle = color;
           ctx.fill();
           if (glow) {
@@ -564,7 +574,7 @@ export class StockForecastChart {
     ctx.font = '600 10px "Inter", sans-serif';
     ctx.fillStyle = '#8b9bb4';
     ctx.textAlign = 'left';
-    ctx.fillText(`DIRECTIONAL EDGE · d × r (+${errorHorizonMin}m · ${sideTag})`, pad.left + 2, errTop - 7);
+    ctx.fillText(`DIRECTIONAL EDGE · d × r (${errorHorizonLabel} · ${sideTag})`, pad.left + 2, errTop - 7);
 
     // Mini color key aligned right above lower pane
     if (plotW > 420) {
@@ -690,9 +700,16 @@ export class StockForecastChart {
       }
     }
     ctx.fillStyle = '#60a5fa';
-    for (const k of [3, 6, 12]) {
-      ctx.fillText(`+${k * 5}m`, xForSlot(nowSlot + k), errBottom + 17);
+    for (const h of [
+      { offset: 3, label: '+15m' },
+      { offset: 6, label: '+30m' },
+      { offset: 12, label: '+60m' },
+    ]) {
+      ctx.fillText(h.label, xForSlot(nowSlot + h.offset), errBottom + 17);
     }
+    ctx.fillStyle = '#22d3ee';
+    ctx.font = '700 11px "JetBrains Mono", monospace';
+    ctx.fillText('EOD', xForSlot(nowSlot + 16), errBottom + 17);
 
     // =========================================================================
     // INTERACTIVE HOVER CROSSHAIR & RICH TOOLTIP
@@ -801,7 +818,8 @@ export class StockForecastChart {
               ? '#94a3b8'
               : '#fb7185';
 
-          const entryTimeStr = histErr.originTime ? fmtTime(histErr.originTime) : `-${errorHorizonMin}m`;
+          const entryTimeStr = histErr.originTime ? fmtTime(histErr.originTime) : errorHorizonLabel;
+          const isEodMode = errorHorizonKey === 'eod';
 
           ctx.textAlign = 'left';
           ctx.font = '500 10.5px "Inter", sans-serif';
@@ -815,7 +833,7 @@ export class StockForecastChart {
           ctx.textAlign = 'left';
           ctx.font = '500 10.5px "Inter", sans-serif';
           ctx.fillStyle = '#22d3ee';
-          ctx.fillText(`Predicted (+${errorHorizonMin}m)`, tipX + 10, tipY + 55);
+          ctx.fillText(`Predicted (${errorHorizonLabel})`, tipX + 10, tipY + 55);
           ctx.textAlign = 'right';
           ctx.font = '600 11px "JetBrains Mono", monospace';
           ctx.fillStyle = '#67e8f9';
@@ -824,7 +842,7 @@ export class StockForecastChart {
           ctx.textAlign = 'left';
           ctx.font = '500 10.5px "Inter", sans-serif';
           ctx.fillStyle = '#cbd5e1';
-          ctx.fillText('Actual Price', tipX + 10, tipY + 73);
+          ctx.fillText(isEodMode ? 'Actual EOD Close' : 'Actual Price', tipX + 10, tipY + 73);
           ctx.textAlign = 'right';
           ctx.font = '700 11px "JetBrains Mono", monospace';
           ctx.fillStyle = '#f8fafc';
@@ -879,21 +897,21 @@ export class StockForecastChart {
         }
       } else if (hoverSlot > nowSlot && ensembleForecast) {
         const stepOffset = hoverSlot - nowSlot;
-        let nearestK = horizons[0];
+        let nearestH = plotHorizons[0];
         let bestDist = Infinity;
-        for (const k of horizons) {
-          const d = Math.abs(k - stepOffset);
+        for (const h of plotHorizons) {
+          const d = Math.abs(h.offset - stepOffset);
           if (d < bestDist) {
             bestDist = d;
-            nearestK = k;
+            nearestH = h;
           }
         }
-        const hx = xForSlot(nowSlot + nearestK);
-        const ens = ensembleForecast[nearestK];
-        const boc = bocpdForecast?.[nearestK];
-        const flow = orderFlowForecast?.[nearestK];
-        const ema = emaForecast?.[nearestK];
-        const ar1 = ar1Forecast?.[nearestK];
+        const hx = xForSlot(nowSlot + nearestH.offset);
+        const ens = ensembleForecast[nearestH.key];
+        const boc = bocpdForecast?.[nearestH.key];
+        const flow = orderFlowForecast?.[nearestH.key];
+        const ema = emaForecast?.[nearestH.key];
+        const ar1 = ar1Forecast?.[nearestH.key];
 
         if (ens) {
           const ey = yForPrice(ens.price);
@@ -905,7 +923,7 @@ export class StockForecastChart {
           ctx.lineWidth = 2;
           ctx.stroke();
 
-          const tipW = 198;
+          const tipW = 208;
           const tipH = flow ? 120 : 104;
           const tipX = hx - tipW - 14 < pad.left ? hx + 14 : hx - tipW - 14;
           const tipY = Math.max(priceTop + 4, Math.min(priceBottom - tipH - 4, ey - tipH / 2));
@@ -913,8 +931,12 @@ export class StockForecastChart {
           this.drawTooltipBox(ctx, tipX, tipY, tipW, tipH);
           ctx.textAlign = 'left';
           ctx.font = '700 10.5px "JetBrains Mono", monospace';
-          ctx.fillStyle = '#93c5fd';
-          ctx.fillText(`+${nearestK * 5}m FORECAST`, tipX + 10, tipY + 17);
+          ctx.fillStyle = nearestH.key === 'eod' ? '#67e8f9' : '#93c5fd';
+          const hdrLabel =
+            nearestH.key === 'eod'
+              ? `EOD (${eodMeta?.subLabel || '4PM ET'})`
+              : `${nearestH.label} FORECAST`;
+          ctx.fillText(hdrLabel, tipX + 10, tipY + 17);
 
           ctx.textAlign = 'right';
           ctx.fillStyle = ens.expectedPct >= 0 ? '#34d399' : '#fb7185';

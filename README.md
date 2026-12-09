@@ -1,6 +1,6 @@
 # BOCPD Real-Time Intraday Stock Predictor
 
-Interactive intraday forecasting dashboard running **Volume-Adaptive Bayesian Online Changepoint Detection (BOCPD)** alongside **OrderFlow (CLV + CMF + VWAP)**, **EMA+Vol**, **AR(1)**, and an **Online Adaptive Hedge Ensemble**—forecasting **+5m, +15m, +20m, +30m, and +60m** price targets with side-aware (Long & Short) asymmetric directional error scoring.
+Interactive intraday forecasting dashboard running **Volume-Adaptive Bayesian Online Changepoint Detection (BOCPD)** alongside **OrderFlow (CLV + CMF + VWAP)**, **EMA+Vol**, **AR(1)**, and an **Online Adaptive Hedge Ensemble**—forecasting **+5m, +15m, +30m, +60m, and EOD** price targets with side-aware (Long & Short) asymmetric directional error scoring.
 
 **Live Demo (GitHub Pages):** [https://msanvido.github.io/stockpredictor/](https://msanvido.github.io/stockpredictor/)
 

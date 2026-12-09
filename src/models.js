@@ -103,29 +103,34 @@ export class OrderFlowModel {
    *  - Short-term order-flow continuation (buying/selling pressure decays quickly)
    *  - Medium-term VWAP gravity (stretched moves revert slightly toward VWAP)
    */
-  forecast(currentPrice, stepsList = [1, 3, 4, 6, 12], predStd = 0.002) {
+  forecast(currentPrice, horizons = [1, 3, 6, 12], predStd = 0.002) {
     const out = {};
     const { pressure, vwapDist, relVol } = this.latest;
     const safeStd = Math.max(predStd, 1e-5);
     const flowDecay = 0.78;
 
-    for (const k of stepsList) {
-      // Short-term order-flow continuation (strongest at +5m/+15m, fades by +60m)
+    for (const item of horizons) {
+      const key = typeof item === 'object' ? item.key : item;
+      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+
+      // Short-term order-flow continuation (strongest at +5m/+15m, fades by +60m/EOD)
       const flowCum = (1 - Math.pow(flowDecay, k)) / (1 - flowDecay);
       const flowDrift = pressure * safeStd * 0.16 * flowCum;
 
       // Gentle VWAP reversion pull when price stretches far from VWAP without volume support
       const volExhaustion = relVol < 1.0 ? 1.15 : 0.75;
-      const reversionFrac = Math.min(0.35, 0.045 * k) * volExhaustion;
+      const reversionFrac = Math.min(0.45, 0.045 * k) * volExhaustion;
       const vwapPull = -vwapDist * reversionFrac;
 
       // Bound total projection to keep forecasts well-behaved
       const maxMove = safeStd * Math.sqrt(k) * 1.4;
       const logRetK = Math.max(-maxMove, Math.min(maxMove, flowDrift + vwapPull));
 
-      out[k] = {
+      out[key] = {
+        key,
         steps: k,
         minutes: k * 5,
+        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
         price: currentPrice * Math.exp(logRetK),
         direction: logRetK >= 0 ? 'UP' : 'DOWN',
         expectedPct: (Math.exp(logRetK) - 1) * 100,
@@ -170,16 +175,20 @@ export class EMATrendModel {
     this.volConfirm = 0.65 * this.volConfirm + 0.35 * targetConfirm;
   }
 
-  forecast(currentPrice, stepsList = [1, 3, 4, 6, 12], volScale = 1.0, useVolumeConfirm = true) {
+  forecast(currentPrice, horizons = [1, 3, 6, 12], volScale = 1.0, useVolumeConfirm = true) {
     const out = {};
     const decay = 0.88;
     const vBoost = useVolumeConfirm ? this.volConfirm : 1.0;
-    for (const k of stepsList) {
+    for (const item of horizons) {
+      const key = typeof item === 'object' ? item.key : item;
+      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
       const cumFactor = (1 - Math.pow(decay, k)) / (1 - decay);
       const logRetK = this.prevSlope * cumFactor * Math.min(1.25, Math.max(0.4, volScale)) * vBoost;
-      out[k] = {
+      out[key] = {
+        key,
         steps: k,
         minutes: k * 5,
+        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
         price: currentPrice * Math.exp(logRetK),
         direction: logRetK >= 0 ? 'UP' : 'DOWN',
         expectedPct: (Math.exp(logRetK) - 1) * 100,
@@ -223,10 +232,12 @@ export class AR1MeanReversionModel {
     }
   }
 
-  forecast(currentPrice, stepsList = [1, 3, 4, 6, 12]) {
+  forecast(currentPrice, horizons = [1, 3, 6, 12]) {
     const out = {};
     const lastRet = this.returns.length ? this.returns[this.returns.length - 1] : 0;
-    for (const k of stepsList) {
+    for (const item of horizons) {
+      const key = typeof item === 'object' ? item.key : item;
+      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
       let cumRet = 0;
       let rPrev = lastRet;
       for (let s = 1; s <= k; s++) {
@@ -234,9 +245,11 @@ export class AR1MeanReversionModel {
         cumRet += rNext;
         rPrev = rNext;
       }
-      out[k] = {
+      out[key] = {
+        key,
         steps: k,
         minutes: k * 5,
+        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
         price: currentPrice * Math.exp(cumRet),
         direction: cumRet >= 0 ? 'UP' : 'DOWN',
         expectedPct: (Math.exp(cumRet) - 1) * 100,
@@ -367,7 +380,7 @@ export function buildEnsembleForecast(
   emaFc,
   ar1Fc,
   orderFlowFc = null,
-  stepsList = [1, 3, 4, 6, 12],
+  horizons = [1, 3, 6, 12],
   weights = null
 ) {
   const out = {};
@@ -377,11 +390,13 @@ export function buildEnsembleForecast(
       ? { BOCPD: 0.30, OrderFlow: 0.30, 'EMA+Vol': 0.25, 'AR(1)': 0.15 }
       : { BOCPD: 0.45, 'EMA+Vol': 0.35, 'AR(1)': 0.20 });
 
-  for (const k of stepsList) {
-    const b = bocpdFc[k];
-    const e = emaFc[k];
-    const a = ar1Fc[k];
-    const f = orderFlowFc?.[k];
+  for (const item of horizons) {
+    const key = typeof item === 'object' ? item.key : item;
+    const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+    const b = bocpdFc[key];
+    const e = emaFc[key];
+    const a = ar1Fc[key];
+    const f = orderFlowFc?.[key];
     if (!b || !e || !a) continue;
 
     const price = f
@@ -394,9 +409,11 @@ export function buildEnsembleForecast(
         (w['AR(1)'] ?? 0.2) * a.price;
 
     const expectedPct = ((price / currentPrice) - 1) * 100;
-    out[k] = {
+    out[key] = {
+      key,
       steps: k,
       minutes: k * 5,
+      label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
       price,
       direction: price >= currentPrice ? 'UP' : 'DOWN',
       expectedPct,

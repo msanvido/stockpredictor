@@ -1382,6 +1382,20 @@
     font-family: var(--font-sans);
     padding-block: 24px;
   }
+
+  .time-range {
+    white-space: nowrap;
+    color: var(--text-secondary);
+  }
+
+  .time-arrow {
+    color: var(--text-muted);
+    padding-inline: 3px;
+  }
+
+  .ledger-pills {
+    align-self: center;
+  }
 }
 
 @media (max-width: 720px) {

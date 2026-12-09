@@ -211,11 +211,11 @@
             </div>
             <div class="horizon-pills" id="errorHorizonPills" role="group" aria-label="Historical error horizon">
               <span class="hp-label">Horizon</span>
-              <button type="button" class="hp-btn" data-horizon="1">+5m</button>
-              <button type="button" class="hp-btn active" data-horizon="3" aria-pressed="true">+15m</button>
-              <button type="button" class="hp-btn" data-horizon="4">+20m</button>
-              <button type="button" class="hp-btn" data-horizon="6">+30m</button>
-              <button type="button" class="hp-btn" data-horizon="12">+60m</button>
+              <button type="button" class="hp-btn" data-horizon="5m">+5m</button>
+              <button type="button" class="hp-btn active" data-horizon="15m" aria-pressed="true">+15m</button>
+              <button type="button" class="hp-btn" data-horizon="30m">+30m</button>
+              <button type="button" class="hp-btn" data-horizon="60m">+60m</button>
+              <button type="button" class="hp-btn" data-horizon="eod">EOD</button>
             </div>
           </div>
           <div class="legend" id="chartLegend" role="group" aria-label="Toggle chart series">
@@ -283,9 +283,9 @@
                 <th>Weight</th>
                 <th>+5m</th>
                 <th>+15m</th>
-                <th>+20m</th>
                 <th>+30m</th>
                 <th>+60m</th>
+                <th>EOD</th>
                 <th>Asym Loss</th>
                 <th>Hit Rate</th>
               </tr>
@@ -299,15 +299,22 @@
         <div class="panel-head">
           <div>
             <h3>Live Prediction Ledger</h3>
-            <p class="panel-sub">Most recent Ensemble forecasts and realized outcomes</p>
+            <p class="panel-sub">Active calls + most recently scored Ensemble outcomes</p>
           </div>
-          <span id="ledgerFilterNote" class="badge neutral">Ensemble · Latest 25</span>
+          <div class="horizon-pills ledger-pills" id="ledgerHorizonPills" role="group" aria-label="Filter prediction ledger by horizon">
+            <button type="button" class="hp-btn active" data-ledger-horizon="all" aria-pressed="true">All</button>
+            <button type="button" class="hp-btn" data-ledger-horizon="5m" aria-pressed="false">+5m</button>
+            <button type="button" class="hp-btn" data-ledger-horizon="15m" aria-pressed="false">+15m</button>
+            <button type="button" class="hp-btn" data-ledger-horizon="30m" aria-pressed="false">+30m</button>
+            <button type="button" class="hp-btn" data-ledger-horizon="60m" aria-pressed="false">+60m</button>
+            <button type="button" class="hp-btn" data-ledger-horizon="eod" aria-pressed="false">EOD</button>
+          </div>
         </div>
         <div class="table-scroll">
           <table>
             <thead>
               <tr>
-                <th>Time</th>
+                <th>Made → Target</th>
                 <th>Horizon</th>
                 <th>Entry</th>
                 <th>Predicted</th>

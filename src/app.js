@@ -10,8 +10,107 @@ import {
 import { fetchIntradayBars, generateNextTick } from './data.js';
 import { StockForecastChart } from './chart.js';
 
-const HORIZONS = [1, 3, 4, 6, 12]; // 5m, 15m, 20m, 30m, 60m
+const HORIZON_KEYS = ['5m', '15m', '30m', '60m', 'eod'];
+const HORIZON_LABELS = {
+  '5m': '+5m',
+  '15m': '+15m',
+  '30m': '+30m',
+  '60m': '+60m',
+  eod: 'EOD',
+};
 const DEFAULT_TICKERS = ['TSLA', 'META', 'NVDA', 'AAPL', 'MSFT', 'SPY'];
+
+const ET_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  weekday: 'short',
+  hour12: false,
+});
+
+function getEtParts(ms) {
+  const parts = Object.fromEntries(
+    ET_FORMATTER.formatToParts(new Date(ms)).map((p) => [p.type, p.value])
+  );
+  return {
+    year: Number(parts.year),
+    month: Number(parts.month),
+    day: Number(parts.day),
+    hour: Number(parts.hour) % 24,
+    minute: Number(parts.minute),
+    weekday: parts.weekday,
+  };
+}
+
+function getEodInfo(barTimeMs) {
+  const et = getEtParts(barTimeMs);
+  const minsOfDay = et.hour * 60 + et.minute;
+  // Final regular-session 5m bar timestamp is 15:55 ET (closes at 16:00 ET)
+  const closeBarMins = 15 * 60 + 55;
+
+  if (minsOfDay < closeBarMins) {
+    const remainingMins = closeBarMins - minsOfDay;
+    const steps = Math.min(78, Math.max(1, Math.round(remainingMins / 5)));
+    const targetTime = barTimeMs + remainingMins * 60 * 1000;
+    const toBellMins = remainingMins + 5;
+    const hrs = Math.floor(toBellMins / 60);
+    const remM = toBellMins % 60;
+    const subLabel = hrs > 0 ? `${hrs}h ${remM}m left` : `${remM}m left`;
+    return {
+      key: 'eod',
+      steps,
+      label: 'EOD',
+      cardLabel: 'EOD · 4PM ET',
+      subLabel,
+      targetTime,
+      isNextDay: false,
+    };
+  }
+
+  // After regular close: target next weekday 15:55 ET closing bar (~1 full session = 78 bars)
+  let probe = barTimeMs + 16 * 60 * 60 * 1000;
+  for (let d = 0; d < 5; d++) {
+    const pEt = getEtParts(probe);
+    if (pEt.weekday !== 'Sat' && pEt.weekday !== 'Sun') {
+      const pMins = pEt.hour * 60 + pEt.minute;
+      const targetTime = probe + (closeBarMins - pMins) * 60 * 1000;
+      return {
+        key: 'eod',
+        steps: 78,
+        label: 'EOD',
+        cardLabel: 'NEXT EOD',
+        subLabel: 'Next 4PM ET',
+        targetTime,
+        isNextDay: true,
+      };
+    }
+    probe += 24 * 60 * 60 * 1000;
+  }
+
+  return {
+    key: 'eod',
+    steps: 78,
+    label: 'EOD',
+    cardLabel: 'EOD',
+    subLabel: '4PM ET',
+    targetTime: barTimeMs + 78 * 5 * 60 * 1000,
+    isNextDay: true,
+  };
+}
+
+function buildHorizonSpecs(barTimeMs) {
+  const eod = getEodInfo(barTimeMs);
+  return [
+    { key: '5m', steps: 1, label: '+5m', cardLabel: '+5 MIN', subLabel: 'Next 5m bar', targetTime: barTimeMs + 5 * 60 * 1000 },
+    { key: '15m', steps: 3, label: '+15m', cardLabel: '+15 MIN', subLabel: '3 bars', targetTime: barTimeMs + 15 * 60 * 1000 },
+    { key: '30m', steps: 6, label: '+30m', cardLabel: '+30 MIN', subLabel: '6 bars', targetTime: barTimeMs + 30 * 60 * 1000 },
+    { key: '60m', steps: 12, label: '+60m', cardLabel: '+60 MIN', subLabel: '12 bars', targetTime: barTimeMs + 60 * 60 * 1000 },
+    eod,
+  ];
+}
 
 const MODEL_COLORS = {
   Ensemble: 'ens',
@@ -31,7 +130,8 @@ class StockPredictorApp {
     this.hazardLambda = 36;
     this.volumeAdaptive = true;
     this.replayIntervalMs = 1200;
-    this.errorHorizonSteps = 3; // default +15m for historical error overlay & sub-chart
+    this.errorHorizonKey = '15m'; // default +15m for historical error overlay & sub-chart
+    this.ledgerHorizonFilter = 'all'; // 'all' | '5m' | '15m' | '30m' | '60m' | 'eod'
     this.sideFilter = 'both'; // 'both' | 'long' | 'short'
     this.allBars = [];
     this.visibleBars = [];
@@ -155,23 +255,41 @@ class StockPredictorApp {
       });
     }
 
-    // Historical Error Horizon pills (+5m, +15m, +20m, +30m, +60m)
+    // Historical Error Horizon pills (+5m, +15m, +30m, +60m, EOD)
     const errorHorizonPills = document.getElementById('errorHorizonPills');
     if (errorHorizonPills) {
       errorHorizonPills.addEventListener('click', (e) => {
         const btn = e.target.closest('[data-horizon]');
         if (!btn) return;
-        const steps = Number(btn.dataset.horizon);
-        if (!steps || steps === this.errorHorizonSteps) return;
-        this.errorHorizonSteps = steps;
+        const key = btn.dataset.horizon;
+        if (!key || key === this.errorHorizonKey) return;
+        this.errorHorizonKey = key;
         for (const el of errorHorizonPills.querySelectorAll('[data-horizon]')) {
-          const active = Number(el.dataset.horizon) === steps;
+          const active = el.dataset.horizon === key;
           el.classList.toggle('active', active);
           el.setAttribute('aria-pressed', String(active));
         }
         if (this.lastState) {
           this.renderDashboard(this.lastState, this.lastVolScale, false);
         }
+      });
+    }
+
+    // Ledger Horizon Filter pills (All / +5m / +15m / +30m / +60m / EOD)
+    const ledgerHorizonPills = document.getElementById('ledgerHorizonPills');
+    if (ledgerHorizonPills) {
+      ledgerHorizonPills.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-ledger-horizon]');
+        if (!btn) return;
+        const key = btn.dataset.ledgerHorizon;
+        if (!key || key === this.ledgerHorizonFilter) return;
+        this.ledgerHorizonFilter = key;
+        for (const el of ledgerHorizonPills.querySelectorAll('[data-ledger-horizon]')) {
+          const active = el.dataset.ledgerHorizon === key;
+          el.classList.toggle('active', active);
+          el.setAttribute('aria-pressed', String(active));
+        }
+        this.renderLedger();
       });
     }
 
@@ -330,10 +448,11 @@ class StockPredictorApp {
   }
 
   recordPredictionsAtBar(barIdx, bar, volScale, predStd = 0.002) {
-    const bFc = this.bocpd.forecast(bar.close, HORIZONS);
-    const eFc = this.ema.forecast(bar.close, HORIZONS, volScale, this.volumeAdaptive);
-    const aFc = this.ar1.forecast(bar.close, HORIZONS);
-    const fFc = this.orderFlow.forecast(bar.close, HORIZONS, predStd);
+    const specs = buildHorizonSpecs(bar.time);
+    const bFc = this.bocpd.forecast(bar.close, specs);
+    const eFc = this.ema.forecast(bar.close, specs, volScale, this.volumeAdaptive);
+    const aFc = this.ar1.forecast(bar.close, specs);
+    const fFc = this.orderFlow.forecast(bar.close, specs, predStd);
     const adaptiveWeights = this.weighter.getWeights(this.volumeAdaptive);
     const ensFc = buildEnsembleForecast(
       bar.close,
@@ -341,7 +460,7 @@ class StockPredictorApp {
       eFc,
       aFc,
       this.volumeAdaptive ? fFc : null,
-      HORIZONS,
+      specs,
       adaptiveWeights
     );
 
@@ -354,21 +473,25 @@ class StockPredictorApp {
     };
 
     for (const [modelName, fc] of Object.entries(modelMap)) {
-      for (const k of HORIZONS) {
-        if (!fc[k]) continue;
+      for (const h of specs) {
+        const item = fc[h.key];
+        if (!item) continue;
         this.predictions.push({
-          id: `${barIdx}-${modelName}-${k}`,
+          id: `${barIdx}-${modelName}-${h.key}`,
           originIdx: barIdx,
           originTime: bar.time,
           originPrice: bar.close,
-          horizonSteps: k,
-          horizonMin: k * 5,
-          targetIdx: barIdx + k,
-          targetTime: bar.time + k * 5 * 60 * 1000,
+          horizonKey: h.key,
+          horizonLabel: h.label,
+          horizonSteps: h.steps,
+          horizonMin: h.steps * 5,
+          targetIdx: barIdx + h.steps,
+          targetTime: h.targetTime,
           resolvedIdx: null,
+          actualTime: null,
           model: modelName,
-          predPrice: fc[k].price,
-          predDir: fc[k].direction,
+          predPrice: item.price,
+          predDir: item.direction,
           actualPrice: null,
           correct: null,
           outcome: null,
@@ -384,22 +507,21 @@ class StockPredictorApp {
       if (p.outcome !== null || p.expired) continue;
       if (bar.time >= p.targetTime) {
         if (bar.time - p.targetTime > maxLateMs) {
-          // Crossed an overnight session break or big missing-bar gap — do not falsely score
           p.expired = true;
           continue;
         }
         p.resolvedIdx = barIdx;
+        p.actualTime = bar.time;
         p.actualPrice = bar.close;
         const outcome = evaluateDirectionalOutcome(p.originPrice, p.predPrice, bar.close);
         p.outcome = outcome;
-        p.correct = outcome.correct; // true | false | null (flat push)
+        p.correct = outcome.correct;
 
-        // Causally update Online Adaptive Ensemble weights from base models (skip flat pushes)
         if (p.model !== 'Ensemble' && outcome.outcomeType !== 'flat') {
           this.weighter.observe(p.model, outcome.asymLossPct);
         }
 
-        if (p.model === 'Ensemble' && p.horizonSteps === 3) {
+        if (p.model === 'Ensemble' && p.horizonKey === '15m') {
           this.scoredMarkers.push({
             barIdx,
             correct: p.correct,
@@ -510,10 +632,12 @@ class StockPredictorApp {
     const windowStartBar = this.visibleBars[Math.max(0, this.visibleBars.length - 78)] || this.visibleBars[0];
     if (!lastBar || !latestState) return;
 
-    const bocpdFc = this.bocpd.forecast(lastBar.close, HORIZONS);
-    const emaFc = this.ema.forecast(lastBar.close, HORIZONS, volScale, this.volumeAdaptive);
-    const ar1Fc = this.ar1.forecast(lastBar.close, HORIZONS);
-    const orderFlowFc = this.orderFlow.forecast(lastBar.close, HORIZONS, latestState.predStd);
+    const specs = buildHorizonSpecs(lastBar.time);
+    const eodSpec = specs.find((h) => h.key === 'eod');
+    const bocpdFc = this.bocpd.forecast(lastBar.close, specs);
+    const emaFc = this.ema.forecast(lastBar.close, specs, volScale, this.volumeAdaptive);
+    const ar1Fc = this.ar1.forecast(lastBar.close, specs);
+    const orderFlowFc = this.orderFlow.forecast(lastBar.close, specs, latestState.predStd);
     const adaptiveWeights = this.weighter.getWeights(this.volumeAdaptive);
     const ensembleFc = buildEnsembleForecast(
       lastBar.close,
@@ -521,7 +645,7 @@ class StockPredictorApp {
       emaFc,
       ar1Fc,
       this.volumeAdaptive ? orderFlowFc : null,
-      HORIZONS,
+      specs,
       adaptiveWeights
     );
 
@@ -621,15 +745,15 @@ class StockPredictorApp {
       volBadge.className = 'badge up';
     }
 
-    // Forecast cards (+5, +15, +20, +30, +60m)
+    // Forecast cards (+5m, +15m, +30m, +60m, EOD)
     const cardsEl = document.getElementById('horizonCards');
     cardsEl.innerHTML = '';
-    for (const k of HORIZONS) {
-      const ens = ensembleFc[k];
-      const boc = bocpdFc[k];
-      const ema = emaFc[k];
-      const ar1 = ar1Fc[k];
-      const flw = this.volumeAdaptive ? orderFlowFc[k] : null;
+    for (const h of specs) {
+      const ens = ensembleFc[h.key];
+      const boc = bocpdFc[h.key];
+      const ema = emaFc[h.key];
+      const ar1 = ar1Fc[h.key];
+      const flw = this.volumeAdaptive ? orderFlowFc[h.key] : null;
       if (!ens || !boc) continue;
 
       const isUp = ens.direction === 'UP';
@@ -648,9 +772,10 @@ class StockPredictorApp {
 
       const card = document.createElement('article');
       card.className = `horizon-card ${isUp ? 'is-up' : 'is-down'}`;
+      const titleSuffix = h.key === 'eod' ? ` <span class="muted">(${h.subLabel})</span>` : '';
       card.innerHTML = `
         <div class="hc-top">
-          <span class="hc-time">+${k * 5} MIN</span>
+          <span class="hc-time">${h.cardLabel}${titleSuffix}</span>
           <span class="badge ${dirClass}">${arrow} ${ens.expectedPct >= 0 ? '+' : ''}${ens.expectedPct.toFixed(2)}%</span>
         </div>
         <div class="hc-price">$${ens.price.toFixed(2)}</div>
@@ -678,13 +803,15 @@ class StockPredictorApp {
     const allHorizonErrors = [];
     const filteredErrors = [];
     const horizonScoredMarkers = [];
+    const isEodHorizon = this.errorHorizonKey === 'eod';
 
     for (const p of this.predictions) {
-      if (p.model === 'Ensemble' && p.horizonSteps === this.errorHorizonSteps && p.outcome) {
+      if (p.model === 'Ensemble' && p.horizonKey === this.errorHorizonKey && p.outcome) {
         const o = p.outcome;
-        const resolvedIdx = p.resolvedIdx ?? p.targetIdx;
+        // For EOD, many origin bars share the same 4pm close, so plot each call at its origin bar
+        const plotIdx = isEodHorizon ? p.originIdx : (p.resolvedIdx ?? p.targetIdx);
         const entry = {
-          barIdx: resolvedIdx,
+          barIdx: plotIdx,
           originIdx: p.originIdx,
           originPrice: p.originPrice,
           originTime: p.originTime,
@@ -709,7 +836,7 @@ class StockPredictorApp {
         if (matchesSide) {
           filteredErrors.push(entry);
           horizonScoredMarkers.push({
-            barIdx: resolvedIdx,
+            barIdx: plotIdx,
             correct: o.correct,
             outcomeType: o.outcomeType,
           });
@@ -735,7 +862,9 @@ class StockPredictorApp {
       regimeShiftIndices: this.regimeShiftIndices,
       scoredMarkers: horizonScoredMarkers,
       historicalErrors: filteredErrors,
-      errorHorizonMin: this.errorHorizonSteps * 5,
+      errorHorizonKey: this.errorHorizonKey,
+      errorHorizonLabel: HORIZON_LABELS[this.errorHorizonKey] || this.errorHorizonKey,
+      eodMeta: eodSpec,
       sideFilter: this.sideFilter,
       visibleHistory,
     });
@@ -808,10 +937,10 @@ class StockPredictorApp {
       let totalScored = 0;
       let asymLossSum = 0;
       const byHorizon = {};
-      for (const k of HORIZONS) {
+      for (const hKey of HORIZON_KEYS) {
         const subset = this.predictions.filter((p) => {
           // Exclude pending, expired (session-gap), and flat/zero-move pushes from directional hit rate
-          if (p.model !== m || p.horizonSteps !== k || !p.outcome || p.correct === null) return false;
+          if (p.model !== m || p.horizonKey !== hKey || !p.outcome || p.correct === null) return false;
           if (this.sideFilter === 'long') return p.outcome.side === 'LONG';
           if (this.sideFilter === 'short') return p.outcome.side === 'SHORT';
           return true;
@@ -822,7 +951,7 @@ class StockPredictorApp {
         }
         totalCorrect += corr;
         totalScored += subset.length;
-        byHorizon[k] = { corr, total: subset.length };
+        byHorizon[hKey] = { corr, total: subset.length };
       }
       return {
         model: m,
@@ -873,8 +1002,8 @@ class StockPredictorApp {
         <td>${weightHtml}</td>
       `;
 
-      for (const k of HORIZONS) {
-        const { corr, total } = s.byHorizon[k];
+      for (const hKey of HORIZON_KEYS) {
+        const { corr, total } = s.byHorizon[hKey];
         if (total > 0) {
           const rate = (corr / total) * 100;
           const isGood = rate >= 50;
@@ -915,27 +1044,51 @@ class StockPredictorApp {
   renderLedger() {
     const tbody = document.getElementById('ledgerBody');
     tbody.innerHTML = '';
-    const recent = this.predictions
-      .filter((p) => {
-        if (p.model !== 'Ensemble') return false;
-        if (this.sideFilter === 'long') return p.predDir === 'UP';
-        if (this.sideFilter === 'short') return p.predDir === 'DOWN';
-        return true;
-      })
-      .slice(-25)
-      .reverse();
 
-    if (recent.length === 0) {
+    const matching = this.predictions.filter((p) => {
+      if (p.model !== 'Ensemble') return false;
+      if (this.ledgerHorizonFilter !== 'all' && p.horizonKey !== this.ledgerHorizonFilter) return false;
+      if (this.sideFilter === 'long') return p.predDir === 'UP';
+      if (this.sideFilter === 'short') return p.predDir === 'DOWN';
+      return true;
+    });
+
+    // Latest open (pending) call per horizon at the top, followed by 30 most recently scored calls
+    const latestPendingByHorizon = new Map();
+    const scored = [];
+    for (const p of matching) {
+      if (p.outcome) {
+        scored.push(p);
+      } else if (!p.expired) {
+        latestPendingByHorizon.set(p.horizonKey, p);
+      }
+    }
+
+    const activePending = HORIZON_KEYS
+      .map((k) => latestPendingByHorizon.get(k))
+      .filter(Boolean);
+
+    const recentScored = scored
+      .sort((a, b) => (b.actualTime ?? b.targetTime) - (a.actualTime ?? a.targetTime) || b.originTime - a.originTime)
+      .slice(0, 30);
+
+    const rows = [...activePending, ...recentScored];
+
+    if (rows.length === 0) {
       tbody.innerHTML = `<tr><td colspan="7" class="empty-row">No matching predictions recorded yet.</td></tr>`;
       return;
     }
 
-    for (const p of recent) {
-      const tr = document.createElement('tr');
-      const timeStr = new Date(p.originTime).toLocaleTimeString([], {
+    const fmtHm = (ms) =>
+      new Date(ms).toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
       });
+
+    for (const p of rows) {
+      const tr = document.createElement('tr');
+      const madeStr = fmtHm(p.originTime);
+      const targetStr = fmtHm(p.actualTime ?? p.targetTime);
       let statusBadge = p.expired
         ? '<span class="badge neutral">GAP SKIP</span>'
         : '<span class="badge pending">PENDING</span>';
@@ -965,8 +1118,8 @@ class StockPredictorApp {
         : '<span class="text-down">SHORT ▼</span>';
 
       tr.innerHTML = `
-        <td>${timeStr}</td>
-        <td>+${p.horizonMin}m</td>
+        <td class="time-range">${madeStr}<span class="time-arrow">→</span>${targetStr}</td>
+        <td>${p.horizonLabel || `+${p.horizonMin}m`}</td>
         <td>$${p.originPrice.toFixed(2)}</td>
         <td>$${p.predPrice.toFixed(2)} ${sideTag}</td>
         <td>${actualStr}</td>
