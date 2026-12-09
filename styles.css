@@ -1094,7 +1094,15 @@
     flex-direction: column;
     gap: 8px;
     overflow: clip;
+    cursor: pointer;
     transition: border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
+  }
+
+  .horizon-card.is-selected {
+    border-color: rgba(34, 211, 238, 0.5);
+    box-shadow:
+      0 0 0 1px rgba(34, 211, 238, 0.28),
+      0 10px 26px -10px rgba(34, 211, 238, 0.25);
   }
 
   .horizon-card::before {

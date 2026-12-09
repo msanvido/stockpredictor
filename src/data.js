@@ -9,93 +9,117 @@ const PROXIES = [
   (url) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
 ];
 
+async function fetchJsonWithTimeout(url, timeoutMs = 3500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return await resp.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseYahooChart(json, symbol) {
+  const result = json?.chart?.result?.[0];
+  if (!result || !result.timestamp) return null;
+
+  const ts = result.timestamp;
+  const quote = result.indicators?.quote?.[0];
+  if (!quote) return null;
+
+  const bars = [];
+  for (let i = 0; i < ts.length; i++) {
+    const close = quote.close?.[i];
+    const open = quote.open?.[i];
+    const high = quote.high?.[i];
+    const low = quote.low?.[i];
+    if (close == null || open == null) continue;
+    const barTime = ts[i] * 1000;
+    const barHigh = high ?? close;
+    const barLow = low ?? close;
+    const barVol = quote.volume?.[i] ?? 0;
+
+    // Yahoo Finance often appends an in-progress mid-bar quote (e.g., 3:34 after 3:30).
+    // Merge it into the current 5m bar instead of creating a phantom extra bar.
+    const prev = bars[bars.length - 1];
+    if (prev && barTime - prev.time < 270_000) {
+      prev.close = close;
+      prev.high = Math.max(prev.high, barHigh);
+      prev.low = Math.min(prev.low, barLow);
+      prev.volume = Math.max(prev.volume, barVol);
+      continue;
+    }
+
+    bars.push({
+      time: barTime,
+      open,
+      high: barHigh,
+      low: barLow,
+      close,
+      volume: barVol,
+    });
+  }
+
+  if (bars.length < 30) return null;
+  return {
+    ticker: symbol,
+    source: 'Yahoo Finance (Live 5m)',
+    currency: result.meta?.currency || 'USD',
+    bars,
+  };
+}
+
 export async function fetchIntradayBars(ticker, customProxy = '') {
   const symbol = ticker.trim().toUpperCase();
   const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
     symbol
   )}?range=5d&interval=5m&includePrePost=true`;
 
-  const localEndpoint = () =>
-    `/api/chart?symbol=${encodeURIComponent(symbol)}&range=5d&interval=5m&includePrePost=true`;
-
   const isLocalHost =
     typeof window !== 'undefined' &&
     ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
 
-  const localCandidates = isLocalHost
-    ? [{ url: localEndpoint(), via: 'Local Live Feed' }]
-    : [];
-
-  const candidates = customProxy.trim()
-    ? [
-        { url: `${customProxy.trim()}${encodeURIComponent(targetUrl)}`, via: 'Custom Proxy' },
-        ...localCandidates,
-        ...PROXIES.map((fn) => ({ url: fn(targetUrl), via: 'Public Proxy' })),
-      ]
-    : [
-        ...localCandidates,
-        ...PROXIES.map((fn) => ({ url: fn(targetUrl), via: 'Public Proxy' })),
-      ];
-
-  for (const candidate of candidates) {
+  // 1. Custom proxy first if user explicitly entered one
+  if (customProxy.trim()) {
     try {
-      const resp = await fetch(candidate.url, { cache: 'no-store' });
-      if (!resp.ok) continue;
-      const json = await resp.json();
-      const result = json?.chart?.result?.[0];
-      if (!result || !result.timestamp) continue;
-
-      const ts = result.timestamp;
-      const quote = result.indicators?.quote?.[0];
-      if (!quote) continue;
-
-      const bars = [];
-      for (let i = 0; i < ts.length; i++) {
-        const close = quote.close?.[i];
-        const open = quote.open?.[i];
-        const high = quote.high?.[i];
-        const low = quote.low?.[i];
-        if (close == null || open == null) continue;
-        const barTime = ts[i] * 1000;
-        const barHigh = high ?? close;
-        const barLow = low ?? close;
-        const barVol = quote.volume?.[i] ?? 0;
-
-        // Yahoo Finance often appends an in-progress mid-bar quote (e.g., 3:34 after 3:30).
-        // Merge it into the current 5m bar instead of creating a phantom extra bar.
-        const prev = bars[bars.length - 1];
-        if (prev && barTime - prev.time < 270_000) {
-          prev.close = close;
-          prev.high = Math.max(prev.high, barHigh);
-          prev.low = Math.min(prev.low, barLow);
-          prev.volume = Math.max(prev.volume, barVol);
-          continue;
-        }
-
-        bars.push({
-          time: barTime,
-          open,
-          high: barHigh,
-          low: barLow,
-          close,
-          volume: barVol,
-        });
-      }
-
-      if (bars.length >= 30) {
-        return {
-          ticker: symbol,
-          source: 'Yahoo Finance (Live 5m)',
-          currency: result.meta?.currency || 'USD',
-          bars,
-        };
-      }
+      const json = await fetchJsonWithTimeout(`${customProxy.trim()}${encodeURIComponent(targetUrl)}`, 4000);
+      const parsed = parseYahooChart(json, symbol);
+      if (parsed) return parsed;
     } catch {
-      // Try next candidate
+      // fall through
     }
   }
 
-  // Fallback: generate realistic 5-day 5m regime-switching intraday bars
+  // 2. Local server.py same-origin proxy (fast, zero CORS)
+  if (isLocalHost) {
+    try {
+      const localUrl = `/api/chart?symbol=${encodeURIComponent(symbol)}&range=5d&interval=5m&includePrePost=true`;
+      const json = await fetchJsonWithTimeout(localUrl, 6000);
+      const parsed = parseYahooChart(json, symbol);
+      if (parsed) return parsed;
+    } catch {
+      // fall through
+    }
+  }
+
+  // 3. Race public CORS proxies in parallel with a tight timeout so static hosting never hangs
+  try {
+    const parsed = await Promise.any(
+      PROXIES.map(async (buildUrl) => {
+        const json = await fetchJsonWithTimeout(buildUrl(targetUrl), 2800);
+        const result = parseYahooChart(json, symbol);
+        if (!result) throw new Error('Invalid Yahoo payload');
+        return result;
+      })
+    );
+    if (parsed) return parsed;
+  } catch {
+    // All public proxies failed or timed out
+  }
+
+  // 4. Fallback: generate realistic 5-day 5m regime-switching intraday bars
   return {
     ticker: symbol,
     source: 'Simulated Feed (Offline Fallback)',

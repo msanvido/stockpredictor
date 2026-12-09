@@ -151,6 +151,7 @@ class StockPredictorApp {
     this.scoredMarkers = [];
     this.lastState = null;
     this.lastVolScale = 1.0;
+    this.loadSeq = 0;
 
     this.chart = new StockForecastChart(document.getElementById('forecastChart'));
     this.bindUI();
@@ -261,17 +262,7 @@ class StockPredictorApp {
       errorHorizonPills.addEventListener('click', (e) => {
         const btn = e.target.closest('[data-horizon]');
         if (!btn) return;
-        const key = btn.dataset.horizon;
-        if (!key || key === this.errorHorizonKey) return;
-        this.errorHorizonKey = key;
-        for (const el of errorHorizonPills.querySelectorAll('[data-horizon]')) {
-          const active = el.dataset.horizon === key;
-          el.classList.toggle('active', active);
-          el.setAttribute('aria-pressed', String(active));
-        }
-        if (this.lastState) {
-          this.renderDashboard(this.lastState, this.lastVolScale, false);
-        }
+        this.selectErrorHorizon(btn.dataset.horizon);
       });
     }
 
@@ -308,6 +299,22 @@ class StockPredictorApp {
         this.chart.render(this.chart.lastRenderState);
       }
     });
+  }
+
+  selectErrorHorizon(key) {
+    if (!key || key === this.errorHorizonKey) return;
+    this.errorHorizonKey = key;
+    const errorHorizonPills = document.getElementById('errorHorizonPills');
+    if (errorHorizonPills) {
+      for (const el of errorHorizonPills.querySelectorAll('[data-horizon]')) {
+        const active = el.dataset.horizon === key;
+        el.classList.toggle('active', active);
+        el.setAttribute('aria-pressed', String(active));
+      }
+    }
+    if (this.lastState) {
+      this.renderDashboard(this.lastState, this.lastVolScale, false);
+    }
   }
 
   renderTickerPills() {
@@ -364,6 +371,7 @@ class StockPredictorApp {
   }
 
   async loadTicker(symbol) {
+    const seq = ++this.loadSeq;
     this.activeTicker = symbol;
     this.renderTickerPills();
     document.getElementById('activeTickerLabel').textContent = symbol;
@@ -371,6 +379,8 @@ class StockPredictorApp {
 
     const customProxy = document.getElementById('proxyInput')?.value || '';
     const data = await fetchIntradayBars(symbol, customProxy);
+    if (seq !== this.loadSeq) return; // ignore stale fetch from an earlier ticker click
+
     // Keep up to the most recent 320 bars so BOCPD & scoring stay fast and responsive
     this.allBars = data.bars.length > 320 ? data.bars.slice(-320) : data.bars;
 
@@ -771,7 +781,12 @@ class StockPredictorApp {
       const agreeLabel = agreeCount === totalBase ? `${totalBase}/${totalBase} Consensus` : `${agreeCount}/${totalBase} Agree`;
 
       const card = document.createElement('article');
-      card.className = `horizon-card ${isUp ? 'is-up' : 'is-down'}`;
+      const isSelected = h.key === this.errorHorizonKey;
+      card.className = `horizon-card ${isUp ? 'is-up' : 'is-down'}${isSelected ? ' is-selected' : ''}`;
+      card.tabIndex = 0;
+      card.setAttribute('role', 'button');
+      card.setAttribute('aria-pressed', String(isSelected));
+      card.title = `Click to inspect ${h.label} historical errors on chart`;
       const titleSuffix = h.key === 'eod' ? ` <span class="muted">(${h.subLabel})</span>` : '';
       card.innerHTML = `
         <div class="hc-top">
@@ -794,16 +809,21 @@ class StockPredictorApp {
           <span class="${agreeCount === totalBase ? (isUp ? 'text-up' : 'text-down') : ''}">${agreeLabel}</span>
         </div>
       `;
+      card.addEventListener('click', () => this.selectErrorHorizon(h.key));
+      card.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          this.selectErrorHorizon(h.key);
+        }
+      });
       cardsEl.appendChild(card);
     }
 
     // Historical directional errors for selected horizon & side filter (Ensemble)
-    const visibleHistory = 78;
-    const startIdx = Math.max(0, this.visibleBars.length - visibleHistory);
+    const isEodHorizon = this.errorHorizonKey === 'eod';
     const allHorizonErrors = [];
     const filteredErrors = [];
     const horizonScoredMarkers = [];
-    const isEodHorizon = this.errorHorizonKey === 'eod';
 
     for (const p of this.predictions) {
       if (p.model === 'Ensemble' && p.horizonKey === this.errorHorizonKey && p.outcome) {
@@ -841,6 +861,20 @@ class StockPredictorApp {
             outcomeType: o.outcomeType,
           });
         }
+      }
+    }
+
+    // Default visible window is 78 bars (~1 trading day). When inspecting EOD mid-session
+    // before today's 4PM ET close, widen the chart window to include the prior session's scored EOD bars.
+    let visibleHistory = 78;
+    let startIdx = Math.max(0, this.visibleBars.length - visibleHistory);
+    if (isEodHorizon && allHorizonErrors.length > 0) {
+      const hasInWindow = allHorizonErrors.some((e) => e.barIdx >= startIdx);
+      if (!hasInWindow) {
+        const latestEodBarIdx = allHorizonErrors[allHorizonErrors.length - 1].barIdx;
+        const needed = Math.min(this.visibleBars.length, Math.max(160, this.visibleBars.length - latestEodBarIdx + 60));
+        visibleHistory = Math.min(220, needed);
+        startIdx = Math.max(0, this.visibleBars.length - visibleHistory);
       }
     }
 
