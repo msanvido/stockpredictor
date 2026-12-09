@@ -1,0 +1,963 @@
+/**
+ * High-DPI HTML5 Canvas chart with synchronized two-pane layout:
+ * - Upper pane: Historical Actual Price, Past Predicted Price overlay with error
+ *   stems/ribbon, BOCPD +/- 1 sigma and 2 sigma uncertainty cones, multi-model
+ *   forecasts (+5, +15, +20, +30, +60m), regime shifts, and Correct/Incorrect markers.
+ * - Lower pane: Historical Prediction Error bars (Actual - Predicted %) aligned
+ *   directly under each historical bar.
+ */
+
+function roundRectPath(ctx, x, y, w, h, r) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+export class StockForecastChart {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.hoverX = null;
+    this.hoverY = null;
+    this.lastRenderState = null;
+    this.visibility = {
+      price: true,
+      pastPred: true,
+      ensemble: true,
+      bocpd: true,
+      orderFlow: true,
+      ema: true,
+      ar1: true,
+      shifts: true,
+      markers: true,
+    };
+
+    this.canvas.addEventListener('mousemove', (e) => {
+      const rect = this.canvas.getBoundingClientRect();
+      this.hoverX = e.clientX - rect.left;
+      this.hoverY = e.clientY - rect.top;
+      if (this.lastRenderState) this.render(this.lastRenderState);
+    });
+    this.canvas.addEventListener('mouseleave', () => {
+      this.hoverX = null;
+      this.hoverY = null;
+      if (this.lastRenderState) this.render(this.lastRenderState);
+    });
+  }
+
+  toggleSeries(seriesKey) {
+    if (seriesKey in this.visibility) {
+      this.visibility[seriesKey] = !this.visibility[seriesKey];
+      if (this.lastRenderState) this.render(this.lastRenderState);
+    }
+    return this.visibility[seriesKey];
+  }
+
+  render(state) {
+    this.lastRenderState = state;
+    const {
+      bars,
+      bocpdForecast,
+      emaForecast,
+      ar1Forecast,
+      orderFlowForecast,
+      ensembleForecast,
+      regimeShiftIndices = [],
+      scoredMarkers = [],
+      historicalErrors = [], // [{ barIdx, originIdx, side, predPrice, actualPrice, diffDollar, diffPct, directionalEdgePct, asymLossPct, outcomeType, correct }]
+      errorHorizonMin = 15,
+      sideFilter = 'both', // 'both' | 'long' | 'short'
+      visibleHistory = 78,
+    } = state;
+
+    if (!bars || bars.length === 0) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const rect = this.canvas.getBoundingClientRect();
+    const W = Math.max(360, rect.width);
+    const H = Math.max(340, rect.height);
+    if (this.canvas.width !== Math.round(W * dpr) || this.canvas.height !== Math.round(H * dpr)) {
+      this.canvas.width = Math.round(W * dpr);
+      this.canvas.height = Math.round(H * dpr);
+    }
+
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, W, H);
+
+    // Layout geometry: Upper price pane + lower historical error sub-pane
+    const pad = { top: 26, right: 82, bottom: 26, left: 14 };
+    const paneGap = 24;
+    const totalPlotH = H - pad.top - pad.bottom;
+    const errPaneH = Math.max(72, Math.round(totalPlotH * 0.25));
+    const pricePaneH = totalPlotH - errPaneH - paneGap;
+    const priceTop = pad.top;
+    const priceBottom = priceTop + pricePaneH;
+    const errTop = priceBottom + paneGap;
+    const errBottom = errTop + errPaneH;
+    const plotW = W - pad.left - pad.right;
+
+    const startIdx = Math.max(0, bars.length - visibleHistory);
+    const histBars = bars.slice(startIdx);
+    const futureSteps = 12; // +60 mins (12 * 5m)
+    const totalSlots = histBars.length + futureSteps;
+    const horizons = [1, 3, 4, 6, 12];
+
+    // Map visible historical errors by absolute barIdx
+    const errByAbsIdx = new Map();
+    const visibleErrors = [];
+    for (const err of historicalErrors) {
+      if (err.barIdx >= startIdx && err.barIdx < bars.length) {
+        errByAbsIdx.set(err.barIdx, err);
+        visibleErrors.push(err);
+      }
+    }
+
+    // Collect min/max price across visible history, past predictions, and enabled forecast series
+    let minP = Infinity;
+    let maxP = -Infinity;
+    for (const b of histBars) {
+      if (b.low < minP) minP = b.low;
+      if (b.high > maxP) maxP = b.high;
+    }
+    if (this.visibility.pastPred) {
+      for (const e of visibleErrors) {
+        if (e.predPrice < minP) minP = e.predPrice;
+        if (e.predPrice > maxP) maxP = e.predPrice;
+      }
+    }
+    for (const k of horizons) {
+      if (this.visibility.bocpd && bocpdForecast?.[k]) {
+        minP = Math.min(minP, bocpdForecast[k].lower2);
+        maxP = Math.max(maxP, bocpdForecast[k].upper2);
+      }
+      const activeFcs = [
+        this.visibility.ema ? emaForecast?.[k] : null,
+        this.visibility.ar1 ? ar1Forecast?.[k] : null,
+        this.visibility.orderFlow ? orderFlowForecast?.[k] : null,
+        this.visibility.ensemble ? ensembleForecast?.[k] : null,
+      ];
+      for (const fc of activeFcs) {
+        if (fc) {
+          minP = Math.min(minP, fc.price);
+          maxP = Math.max(maxP, fc.price);
+        }
+      }
+    }
+    const pPad = (maxP - minP) * 0.09 || 1;
+    minP -= pPad;
+    maxP += pPad;
+
+    const xForSlot = (slot) => pad.left + (slot / Math.max(1, totalSlots - 1)) * plotW;
+    const yForPrice = (p) => priceTop + ((maxP - p) / (maxP - minP)) * pricePaneH;
+
+    const nowSlot = histBars.length - 1;
+    const nowX = xForSlot(nowSlot);
+    const lastBar = histBars[nowSlot];
+    const monoFont = '11px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+
+    // Forecast zone subtle tint (upper pane)
+    const forecastZoneGrad = ctx.createLinearGradient(nowX, priceTop, pad.left + plotW, priceTop);
+    forecastZoneGrad.addColorStop(0, 'rgba(59, 130, 246, 0.065)');
+    forecastZoneGrad.addColorStop(1, 'rgba(16, 185, 129, 0.025)');
+    ctx.fillStyle = forecastZoneGrad;
+    ctx.fillRect(nowX, priceTop, pad.left + plotW - nowX, pricePaneH);
+
+    // Horizontal grid lines + Y-axis labels (upper price pane)
+    ctx.font = monoFont;
+    ctx.textAlign = 'left';
+    const gridRows = 4;
+    for (let i = 0; i <= gridRows; i++) {
+      const p = minP + (i / gridRows) * (maxP - minP);
+      const y = yForPrice(p);
+      ctx.strokeStyle = i === 0 || i === gridRows ? 'rgba(148, 163, 184, 0.14)' : 'rgba(148, 163, 184, 0.08)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + plotW, y);
+      ctx.stroke();
+
+      ctx.fillStyle = '#7c8ea8';
+      ctx.fillText(`$${p.toFixed(2)}`, pad.left + plotW + 10, y + 3.5);
+    }
+
+    // Subtle vertical horizon guide lines (+15m, +30m, +60m)
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.07)';
+    ctx.lineWidth = 1;
+    for (const k of [3, 6, 12]) {
+      const hx = xForSlot(nowSlot + k);
+      ctx.beginPath();
+      ctx.moveTo(hx, priceTop);
+      ctx.lineTo(hx, priceBottom);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Regime shift vertical markers
+    if (this.visibility.shifts) {
+      ctx.save();
+      let lastLabelX = -100;
+      for (const idx of regimeShiftIndices) {
+        if (idx >= startIdx && idx < bars.length) {
+          const x = xForSlot(idx - startIdx);
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.36)';
+          ctx.lineWidth = 1.15;
+          ctx.setLineDash([3, 4]);
+          ctx.beginPath();
+          ctx.moveTo(x, priceTop);
+          ctx.lineTo(x, priceBottom);
+          ctx.stroke();
+
+          if (x - lastLabelX > 56 && Math.abs(x - nowX) > 38) {
+            ctx.setLineDash([]);
+            roundRectPath(ctx, x - 20, priceTop + 4, 40, 16, 4);
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.45)';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.fillStyle = '#fbbf24';
+            ctx.font = '600 9.5px "Inter", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('SHIFT', x, priceTop + 15);
+            lastLabelX = x;
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    // NOW divider line + badge (spans both panes)
+    ctx.save();
+    ctx.strokeStyle = 'rgba(96, 165, 250, 0.45)';
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(nowX, priceTop);
+    ctx.lineTo(nowX, priceBottom);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(nowX, errTop);
+    ctx.lineTo(nowX, errBottom);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.save();
+    roundRectPath(ctx, nowX - 21, 4, 42, 17, 5);
+    ctx.fillStyle = 'rgba(59, 130, 246, 0.2)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(96, 165, 250, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = '#93c5fd';
+    ctx.font = '700 10px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('NOW', nowX, 16);
+    ctx.restore();
+
+    // BOCPD Uncertainty Cones (+/- 2 sigma, +/- 1 sigma)
+    if (this.visibility.bocpd && lastBar && bocpdForecast) {
+      const conePts = [{ slot: nowSlot, u2: lastBar.close, l2: lastBar.close, u1: lastBar.close, l1: lastBar.close }];
+      for (const k of horizons) {
+        const bf = bocpdForecast[k];
+        if (bf) {
+          conePts.push({ slot: nowSlot + k, u2: bf.upper2, l2: bf.lower2, u1: bf.upper1, l1: bf.lower1 });
+        }
+      }
+
+      const grad2 = ctx.createLinearGradient(nowX, 0, pad.left + plotW, 0);
+      grad2.addColorStop(0, 'rgba(59, 130, 246, 0.14)');
+      grad2.addColorStop(1, 'rgba(59, 130, 246, 0.05)');
+      ctx.fillStyle = grad2;
+      ctx.beginPath();
+      conePts.forEach((pt, idx) => {
+        const x = xForSlot(pt.slot);
+        const y = yForPrice(pt.u2);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      for (let i = conePts.length - 1; i >= 0; i--) {
+        ctx.lineTo(xForSlot(conePts[i].slot), yForPrice(conePts[i].l2));
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(96, 165, 250, 0.22)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath();
+      conePts.forEach((pt, idx) => {
+        const x = xForSlot(pt.slot);
+        const y = yForPrice(pt.u2);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.beginPath();
+      conePts.forEach((pt, idx) => {
+        const x = xForSlot(pt.slot);
+        const y = yForPrice(pt.l2);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+
+      const grad1 = ctx.createLinearGradient(nowX, 0, pad.left + plotW, 0);
+      grad1.addColorStop(0, 'rgba(59, 130, 246, 0.28)');
+      grad1.addColorStop(1, 'rgba(34, 211, 238, 0.14)');
+      ctx.fillStyle = grad1;
+      ctx.beginPath();
+      conePts.forEach((pt, idx) => {
+        const x = xForSlot(pt.slot);
+        const y = yForPrice(pt.u1);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      for (let i = conePts.length - 1; i >= 0; i--) {
+        ctx.lineTo(xForSlot(conePts[i].slot), yForPrice(conePts[i].l1));
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Historical Past Predicted Overlay + Error Stems (color-coded by Asymmetric Outcome)
+    if (this.visibility.pastPred && visibleErrors.length > 0) {
+      for (let idx = 0; idx < visibleErrors.length; idx++) {
+        const e = visibleErrors[idx];
+        const slot = e.barIdx - startIdx;
+        const x = xForSlot(slot);
+        const yAct = yForPrice(e.actualPrice);
+        const yPred = yForPrice(e.predPrice);
+
+        const isOvershoot = e.outcomeType === 'overshoot';
+        const isShortfall = e.outcomeType === 'shortfall';
+        const isFlat = e.outcomeType === 'flat';
+
+        // Segment ribbon between consecutive error points
+        if (idx > 0 && visibleErrors[idx - 1].barIdx === e.barIdx - 1) {
+          const prev = visibleErrors[idx - 1];
+          const px = xForSlot(prev.barIdx - startIdx);
+          const pAct = yForPrice(prev.actualPrice);
+          const pPred = yForPrice(prev.predPrice);
+          ctx.beginPath();
+          ctx.moveTo(px, pAct);
+          ctx.lineTo(x, yAct);
+          ctx.lineTo(x, yPred);
+          ctx.lineTo(px, pPred);
+          ctx.closePath();
+          ctx.fillStyle = isOvershoot
+            ? 'rgba(16, 185, 129, 0.13)'
+            : isShortfall
+            ? 'rgba(56, 189, 248, 0.10)'
+            : isFlat
+            ? 'rgba(148, 163, 184, 0.08)'
+            : 'rgba(244, 63, 94, 0.13)';
+          ctx.fill();
+        }
+
+        // Vertical error stem from Predicted to Actual
+        ctx.strokeStyle = isOvershoot
+          ? 'rgba(52, 211, 153, 0.52)'
+          : isShortfall
+          ? 'rgba(56, 189, 248, 0.48)'
+          : isFlat
+          ? 'rgba(148, 163, 184, 0.40)'
+          : 'rgba(251, 113, 133, 0.56)';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(x, yPred);
+        ctx.lineTo(x, yAct);
+        ctx.stroke();
+      }
+
+      // 2. Dashed Cyan Past Predicted Line
+      ctx.save();
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)';
+      ctx.lineWidth = 1.65;
+      ctx.setLineDash([4, 3]);
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < visibleErrors.length; i++) {
+        const e = visibleErrors[i];
+        const x = xForSlot(e.barIdx - startIdx);
+        const y = yForPrice(e.predPrice);
+        const contiguous = i > 0 && visibleErrors[i - 1].barIdx === e.barIdx - 1;
+        if (!started || !contiguous) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Historical Actual Price Area Fill & Line
+    if (this.visibility.price && histBars.length > 1) {
+      const areaGrad = ctx.createLinearGradient(0, priceTop, 0, priceBottom);
+      areaGrad.addColorStop(0, 'rgba(226, 232, 240, 0.12)');
+      areaGrad.addColorStop(0.75, 'rgba(59, 130, 246, 0.03)');
+      areaGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+
+      ctx.beginPath();
+      histBars.forEach((b, i) => {
+        const x = xForSlot(i);
+        const y = yForPrice(b.close);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.lineTo(xForSlot(histBars.length - 1), priceBottom);
+      ctx.lineTo(xForSlot(0), priceBottom);
+      ctx.closePath();
+      ctx.fillStyle = areaGrad;
+      ctx.fill();
+
+      ctx.save();
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 2.1;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      histBars.forEach((b, i) => {
+        const x = xForSlot(i);
+        const y = yForPrice(b.close);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Outcome-matched markers on historical bars
+    if (this.visibility.markers) {
+      for (const m of scoredMarkers) {
+        if (m.barIdx >= startIdx && m.barIdx < bars.length) {
+          const x = xForSlot(m.barIdx - startIdx);
+          const y = yForPrice(bars[m.barIdx].close);
+          ctx.beginPath();
+          ctx.arc(x, y, 3.6, 0, Math.PI * 2);
+          ctx.fillStyle =
+            m.outcomeType === 'overshoot'
+              ? '#10b981'
+              : m.outcomeType === 'shortfall'
+              ? '#38bdf8'
+              : m.outcomeType === 'flat'
+              ? '#94a3b8'
+              : '#f43f5e';
+          ctx.fill();
+          ctx.strokeStyle = '#070b14';
+          ctx.lineWidth = 1.3;
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Forecast trajectories (+5, +15, +20, +30, +60m)
+    const drawForecastLine = (fcMap, color, dashed = false, lineWidth = 2, glow = false) => {
+      if (!fcMap || !lastBar) return;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineWidth;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      if (dashed) ctx.setLineDash([5, 4]);
+      if (glow) {
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 10;
+      }
+      ctx.beginPath();
+      ctx.moveTo(nowX, yForPrice(lastBar.close));
+      for (const k of horizons) {
+        if (fcMap[k]) {
+          ctx.lineTo(xForSlot(nowSlot + k), yForPrice(fcMap[k].price));
+        }
+      }
+      ctx.stroke();
+
+      ctx.shadowBlur = 0;
+      ctx.setLineDash([]);
+      for (const k of horizons) {
+        if (fcMap[k]) {
+          const x = xForSlot(nowSlot + k);
+          const y = yForPrice(fcMap[k].price);
+          ctx.beginPath();
+          ctx.arc(x, y, glow ? 3.8 : 2.8, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+          if (glow) {
+            ctx.strokeStyle = '#070b14';
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+          }
+        }
+      }
+      ctx.restore();
+    };
+
+    if (this.visibility.ar1) drawForecastLine(ar1Forecast, '#a855f7', true, 1.5, false);
+    if (this.visibility.ema) drawForecastLine(emaForecast, '#f59e0b', true, 1.8, false);
+    if (this.visibility.orderFlow && orderFlowForecast) drawForecastLine(orderFlowForecast, '#f472b6', true, 1.9, false);
+    if (this.visibility.bocpd) drawForecastLine(bocpdForecast, '#60a5fa', false, 2.2, false);
+    if (this.visibility.ensemble) drawForecastLine(ensembleForecast, '#34d399', false, 2.6, true);
+
+    // Current Price Glowing Dot & Right-Axis Price Tag
+    if (lastBar) {
+      const nowY = yForPrice(lastBar.close);
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.22)';
+      ctx.setLineDash([2, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(nowX, nowY);
+      ctx.lineTo(pad.left + plotW, nowY);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.beginPath();
+      ctx.arc(nowX, nowY, 8.5, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(52, 211, 153, 0.22)';
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(nowX, nowY, 4, 0, Math.PI * 2);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fill();
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      const tagX = pad.left + plotW + 5;
+      const tagY = Math.max(priceTop, Math.min(priceBottom - 18, nowY - 10));
+      roundRectPath(ctx, tagX, tagY, pad.right - 9, 20, 5);
+      ctx.fillStyle = '#2563eb';
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 10.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`$${lastBar.close.toFixed(2)}`, tagX + (pad.right - 9) / 2, tagY + 13.5);
+    }
+
+    // =========================================================================
+    // LOWER PANE: Directional Edge Bars (d * r %, works for Long & Short)
+    // =========================================================================
+    ctx.save();
+    roundRectPath(ctx, pad.left, errTop, plotW, errPaneH, 6);
+    ctx.fillStyle = 'rgba(7, 11, 20, 0.42)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.10)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const sideTag = sideFilter === 'long' ? 'LONG ONLY' : sideFilter === 'short' ? 'SHORT ONLY' : 'LONG & SHORT';
+    ctx.font = '600 10px "Inter", sans-serif';
+    ctx.fillStyle = '#8b9bb4';
+    ctx.textAlign = 'left';
+    ctx.fillText(`DIRECTIONAL EDGE · d × r (+${errorHorizonMin}m · ${sideTag})`, pad.left + 2, errTop - 7);
+
+    // Mini color key aligned right above lower pane
+    if (plotW > 420) {
+      ctx.textAlign = 'right';
+      ctx.font = '500 9.5px "Inter", sans-serif';
+      const keyRight = pad.left + plotW;
+      ctx.fillStyle = '#fb7185';
+      ctx.fillText('■ Wrong Way', keyRight, errTop - 7);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillText('■ Right (Shortfall)', keyRight - 84, errTop - 7);
+      ctx.fillStyle = '#34d399';
+      ctx.fillText('■ Favorable Overshoot', keyRight - 188, errTop - 7);
+    }
+
+    let maxAbsEdgePct = 0.25;
+    for (const e of visibleErrors) {
+      const a = Math.abs(e.directionalEdgePct ?? e.diffPct);
+      if (a > maxAbsEdgePct) maxAbsEdgePct = a;
+    }
+    maxAbsEdgePct *= 1.15;
+
+    const errZeroY = errTop + errPaneH / 2;
+    const yForErr = (pct) => errZeroY - (pct / maxAbsEdgePct) * (errPaneH * 0.44);
+
+    // Zero baseline + +/- guide lines
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, errZeroY);
+    ctx.lineTo(pad.left + plotW, errZeroY);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+    ctx.setLineDash([2, 3]);
+    for (const pct of [maxAbsEdgePct * 0.75, -maxAbsEdgePct * 0.75]) {
+      const gy = yForErr(pct);
+      ctx.beginPath();
+      ctx.moveTo(pad.left, gy);
+      ctx.lineTo(pad.left + plotW, gy);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // Right-axis edge labels
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#34d399';
+    ctx.fillText(`+${(maxAbsEdgePct * 0.75).toFixed(2)}%`, pad.left + plotW + 10, yForErr(maxAbsEdgePct * 0.75) + 3.5);
+    ctx.fillStyle = '#7c8ea8';
+    ctx.fillText(' 0.00%', pad.left + plotW + 10, errZeroY + 3.5);
+    ctx.fillStyle = '#fb7185';
+    ctx.fillText(`-${(maxAbsEdgePct * 0.75).toFixed(2)}%`, pad.left + plotW + 10, yForErr(-maxAbsEdgePct * 0.75) + 3.5);
+
+    let hoverSlot = null;
+    if (this.hoverX !== null && this.hoverX >= pad.left && this.hoverX <= pad.left + plotW) {
+      hoverSlot = Math.max(
+        0,
+        Math.min(totalSlots - 1, Math.round(((this.hoverX - pad.left) / plotW) * (totalSlots - 1)))
+      );
+    }
+
+    // Draw individual Directional Edge bars (d * r %)
+    const slotW = plotW / Math.max(1, totalSlots - 1);
+    const barW = Math.max(2.5, Math.min(9, slotW * 0.62));
+    for (const e of visibleErrors) {
+      const slot = e.barIdx - startIdx;
+      const cx = xForSlot(slot);
+      const edgePct = e.directionalEdgePct ?? e.diffPct;
+      const yVal = yForErr(edgePct);
+      const topY = Math.min(errZeroY, yVal);
+      const h = Math.max(1.8, Math.abs(yVal - errZeroY));
+      const isHovered = hoverSlot === slot;
+
+      if (e.outcomeType === 'overshoot') {
+        ctx.fillStyle = isHovered ? '#34d399' : 'rgba(16, 185, 129, 0.78)';
+      } else if (e.outcomeType === 'shortfall') {
+        ctx.fillStyle = isHovered ? '#7dd3fc' : 'rgba(56, 189, 248, 0.70)';
+      } else if (e.outcomeType === 'flat') {
+        ctx.fillStyle = isHovered ? '#cbd5e1' : 'rgba(148, 163, 184, 0.55)';
+      } else {
+        ctx.fillStyle = isHovered ? '#fb7185' : 'rgba(244, 63, 94, 0.78)';
+      }
+      ctx.fillRect(cx - barW / 2, topY, barW, h);
+
+      if (isHovered) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(cx - barW / 2, topY, barW, h);
+      }
+    }
+
+    // Future zone note inside lower error pane
+    if (pad.left + plotW - nowX > 72) {
+      ctx.font = '500 10px "Inter", sans-serif';
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+      ctx.textAlign = 'center';
+      ctx.fillText('Pending future', nowX + (pad.left + plotW - nowX) / 2, errZeroY + 3.5);
+    }
+    ctx.restore();
+
+    // X-axis labels along the bottom of the lower pane
+    ctx.font = monoFont;
+    ctx.fillStyle = '#7c8ea8';
+    ctx.textAlign = 'center';
+    const fmtTime = (ms) => {
+      const d = new Date(ms);
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    };
+    const tickIndices = [
+      0,
+      Math.floor(histBars.length * 0.33),
+      Math.floor(histBars.length * 0.66),
+      histBars.length - 1,
+    ];
+    let lastTickX = -100;
+    for (const i of tickIndices) {
+      if (histBars[i]) {
+        const tx = xForSlot(i);
+        if (tx - lastTickX > 52) {
+          ctx.fillText(fmtTime(histBars[i].time), tx, errBottom + 17);
+          lastTickX = tx;
+        }
+      }
+    }
+    ctx.fillStyle = '#60a5fa';
+    for (const k of [3, 6, 12]) {
+      ctx.fillText(`+${k * 5}m`, xForSlot(nowSlot + k), errBottom + 17);
+    }
+
+    // =========================================================================
+    // INTERACTIVE HOVER CROSSHAIR & RICH TOOLTIP
+    // =========================================================================
+    if (hoverSlot !== null) {
+      const cx = xForSlot(hoverSlot);
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.32)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(cx, priceTop);
+      ctx.lineTo(cx, priceBottom);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx, errTop);
+      ctx.lineTo(cx, errBottom);
+      ctx.stroke();
+      ctx.restore();
+
+      if (hoverSlot <= nowSlot && histBars[hoverSlot]) {
+        const b = histBars[hoverSlot];
+        const absIdx = startIdx + hoverSlot;
+        const histErr = errByAbsIdx.get(absIdx);
+        const prev = histBars[hoverSlot - 1] || b;
+        const deltaPct = ((b.close / prev.close) - 1) * 100;
+        const cyAct = yForPrice(b.close);
+
+        // Highlight error gap on hover if prediction exists for this bar
+        if (histErr) {
+          const cyPred = yForPrice(histErr.predPrice);
+          ctx.save();
+          ctx.strokeStyle =
+            histErr.outcomeType === 'overshoot'
+              ? '#34d399'
+              : histErr.outcomeType === 'shortfall'
+              ? '#38bdf8'
+              : histErr.outcomeType === 'flat'
+              ? '#94a3b8'
+              : '#fb7185';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.moveTo(cx, cyPred);
+          ctx.lineTo(cx, cyAct);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(cx, cyPred, 4.8, 0, Math.PI * 2);
+          ctx.fillStyle = '#22d3ee';
+          ctx.fill();
+          ctx.strokeStyle = '#070b14';
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Highlight actual price point
+        ctx.beginPath();
+        ctx.arc(cx, cyAct, 5, 0, Math.PI * 2);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fill();
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Tooltip Card
+        const tipW = histErr ? 242 : 170;
+        const tipH = histErr ? 150 : 68;
+        const tipX = cx + 14 + tipW > pad.left + plotW ? cx - tipW - 14 : cx + 14;
+        const tipY = Math.max(priceTop + 4, Math.min(priceBottom - tipH - 4, cyAct - tipH / 2));
+
+        this.drawTooltipBox(ctx, tipX, tipY, tipW, tipH);
+        ctx.textAlign = 'left';
+        ctx.font = '600 10.5px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(fmtTime(b.time), tipX + 10, tipY + 17);
+
+        if (histErr) {
+          const sideColor = histErr.side === 'LONG' ? '#34d399' : '#fb7185';
+          ctx.textAlign = 'right';
+          ctx.fillStyle = sideColor;
+          ctx.fillText(
+            histErr.side === 'LONG' ? 'LONG ▲ CALL' : 'SHORT ▼ CALL',
+            tipX + tipW - 10,
+            tipY + 17
+          );
+
+          const edge = histErr.directionalEdgePct;
+          const edgeCol =
+            histErr.outcomeType === 'flat' ? '#94a3b8' : edge > 0 ? '#34d399' : '#fb7185';
+          const outcomeLabel =
+            histErr.outcomeType === 'overshoot'
+              ? '★ OVERSHOOT (0.2×)'
+              : histErr.outcomeType === 'shortfall'
+              ? '✓ RIGHT (1.0×)'
+              : histErr.outcomeType === 'flat'
+              ? '— FLAT PUSH'
+              : '✕ WRONG WAY (2.5×)';
+          const outcomeCol =
+            histErr.outcomeType === 'overshoot'
+              ? '#34d399'
+              : histErr.outcomeType === 'shortfall'
+              ? '#38bdf8'
+              : histErr.outcomeType === 'flat'
+              ? '#94a3b8'
+              : '#fb7185';
+
+          const entryTimeStr = histErr.originTime ? fmtTime(histErr.originTime) : `-${errorHorizonMin}m`;
+
+          ctx.textAlign = 'left';
+          ctx.font = '500 10.5px "Inter", sans-serif';
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillText(`Entry (${entryTimeStr})`, tipX + 10, tipY + 37);
+          ctx.textAlign = 'right';
+          ctx.font = '600 11px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#cbd5e1';
+          ctx.fillText(`$${histErr.originPrice.toFixed(2)}`, tipX + tipW - 10, tipY + 37);
+
+          ctx.textAlign = 'left';
+          ctx.font = '500 10.5px "Inter", sans-serif';
+          ctx.fillStyle = '#22d3ee';
+          ctx.fillText(`Predicted (+${errorHorizonMin}m)`, tipX + 10, tipY + 55);
+          ctx.textAlign = 'right';
+          ctx.font = '600 11px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#67e8f9';
+          ctx.fillText(`$${histErr.predPrice.toFixed(2)}`, tipX + tipW - 10, tipY + 55);
+
+          ctx.textAlign = 'left';
+          ctx.font = '500 10.5px "Inter", sans-serif';
+          ctx.fillStyle = '#cbd5e1';
+          ctx.fillText('Actual Price', tipX + 10, tipY + 73);
+          ctx.textAlign = 'right';
+          ctx.font = '700 11px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillText(`$${histErr.actualPrice.toFixed(2)}`, tipX + tipW - 10, tipY + 73);
+
+          ctx.textAlign = 'left';
+          ctx.font = '500 10.5px "Inter", sans-serif';
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillText('Dir. Edge (d × r)', tipX + 10, tipY + 92);
+          ctx.textAlign = 'right';
+          ctx.font = '700 11px "JetBrains Mono", monospace';
+          ctx.fillStyle = edgeCol;
+          ctx.fillText(`${edge > 0 ? '+' : ''}${edge.toFixed(2)}%`, tipX + tipW - 10, tipY + 92);
+
+          ctx.textAlign = 'left';
+          ctx.font = '500 10.5px "Inter", sans-serif';
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillText('Asym. Loss', tipX + 10, tipY + 110);
+          ctx.textAlign = 'right';
+          ctx.font = '600 10.5px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#cbd5e1';
+          ctx.fillText(`${histErr.asymLossPct.toFixed(2)}%`, tipX + tipW - 10, tipY + 110);
+
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(tipX + 10, tipY + 121);
+          ctx.lineTo(tipX + tipW - 10, tipY + 121);
+          ctx.stroke();
+
+          ctx.textAlign = 'left';
+          ctx.font = '500 10px "Inter", sans-serif';
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillText('Outcome', tipX + 10, tipY + 138);
+          ctx.textAlign = 'right';
+          ctx.font = '700 10px "JetBrains Mono", monospace';
+          ctx.fillStyle = outcomeCol;
+          ctx.fillText(outcomeLabel, tipX + tipW - 10, tipY + 138);
+        } else {
+          ctx.textAlign = 'right';
+          ctx.fillStyle = deltaPct >= 0 ? '#34d399' : '#fb7185';
+          ctx.fillText(`${deltaPct >= 0 ? '+' : ''}${deltaPct.toFixed(2)}% (5m)`, tipX + tipW - 10, tipY + 17);
+
+          ctx.textAlign = 'left';
+          ctx.font = '700 13.5px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillText(`$${b.close.toFixed(2)}`, tipX + 10, tipY + 38);
+
+          ctx.font = '500 10px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#7c8ea8';
+          ctx.fillText(`H $${b.high.toFixed(2)}  L $${b.low.toFixed(2)}`, tipX + 10, tipY + 56);
+        }
+      } else if (hoverSlot > nowSlot && ensembleForecast) {
+        const stepOffset = hoverSlot - nowSlot;
+        let nearestK = horizons[0];
+        let bestDist = Infinity;
+        for (const k of horizons) {
+          const d = Math.abs(k - stepOffset);
+          if (d < bestDist) {
+            bestDist = d;
+            nearestK = k;
+          }
+        }
+        const hx = xForSlot(nowSlot + nearestK);
+        const ens = ensembleForecast[nearestK];
+        const boc = bocpdForecast?.[nearestK];
+        const flow = orderFlowForecast?.[nearestK];
+        const ema = emaForecast?.[nearestK];
+        const ar1 = ar1Forecast?.[nearestK];
+
+        if (ens) {
+          const ey = yForPrice(ens.price);
+          ctx.beginPath();
+          ctx.arc(hx, ey, 6, 0, Math.PI * 2);
+          ctx.fillStyle = '#34d399';
+          ctx.fill();
+          ctx.strokeStyle = '#070b14';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+
+          const tipW = 198;
+          const tipH = flow ? 120 : 104;
+          const tipX = hx - tipW - 14 < pad.left ? hx + 14 : hx - tipW - 14;
+          const tipY = Math.max(priceTop + 4, Math.min(priceBottom - tipH - 4, ey - tipH / 2));
+
+          this.drawTooltipBox(ctx, tipX, tipY, tipW, tipH);
+          ctx.textAlign = 'left';
+          ctx.font = '700 10.5px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#93c5fd';
+          ctx.fillText(`+${nearestK * 5}m FORECAST`, tipX + 10, tipY + 17);
+
+          ctx.textAlign = 'right';
+          ctx.fillStyle = ens.expectedPct >= 0 ? '#34d399' : '#fb7185';
+          ctx.fillText(`${ens.expectedPct >= 0 ? '+' : ''}${ens.expectedPct.toFixed(2)}%`, tipX + tipW - 10, tipY + 17);
+
+          const rows = [
+            ['Ensemble', ens ? `$${ens.price.toFixed(2)}` : '—', '#34d399'],
+            ['BOCPD', boc ? `$${boc.price.toFixed(2)}` : '—', '#60a5fa'],
+            ...(flow ? [['OrderFlow', `$${flow.price.toFixed(2)}`, '#f472b6']] : []),
+            ['EMA+Vol', ema ? `$${ema.price.toFixed(2)}` : '—', '#fbbf24'],
+            ['AR(1)', ar1 ? `$${ar1.price.toFixed(2)}` : '—', '#c084fc'],
+          ];
+          rows.forEach(([label, val, col], idx) => {
+            const ry = tipY + 36 + idx * 16;
+            ctx.textAlign = 'left';
+            ctx.font = '500 10.5px "Inter", sans-serif';
+            ctx.fillStyle = col;
+            ctx.fillText(label, tipX + 10, ry);
+            ctx.textAlign = 'right';
+            ctx.font = '600 10.5px "JetBrains Mono", monospace';
+            ctx.fillStyle = '#f1f5f9';
+            ctx.fillText(val, tipX + tipW - 10, ry);
+          });
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  drawTooltipBox(ctx, x, y, w, h) {
+    ctx.save();
+    roundRectPath(ctx, x, y, w, h, 8);
+    ctx.fillStyle = 'rgba(10, 16, 30, 0.95)';
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+    ctx.shadowBlur = 16;
+    ctx.shadowOffsetY = 6;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+  }
+}

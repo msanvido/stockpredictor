@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <title>BOCPD Intraday Predictor · Real-Time Regime & Forecast Terminal</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <path d="M3 16.5L7.5 11.5L11 14L15.5 7.5L21 10" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="15.5" cy="7.5" r="2.25" fill="#10b981" />
+            <path d="M15.5 3.5V20.5" stroke="#f59e0b" stroke-width="1.25" stroke-dasharray="2 2.5" opacity="0.85" />
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1>BOCPD Intraday Predictor</h1>
+            <span id="sourceBadge" class="badge neutral source-pill">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span class="source-label">Loading...</span>
+            </span>
+          </div>
+          <p class="brand-sub">Bayesian Online Changepoint Detection · 5m Multi-Model Forecast</p>
+        </div>
+      </div>
+
+      <div class="controls">
+        <div id="tickerPills" class="ticker-pills" role="tablist" aria-label="Tracked tickers"></div>
+        <form id="addTickerForm" class="add-ticker" aria-label="Add custom ticker">
+          <input id="tickerInput" type="text" placeholder="Add symbol…" maxlength="10" autocomplete="off" spellcheck="false" aria-label="Ticker symbol" />
+          <button type="submit" aria-label="Add ticker" title="Add ticker">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </button>
+        </form>
+      </div>
+    </header>
+
+    <section class="toolbar" aria-label="Simulation and model controls">
+      <div class="tool-group">
+        <label class="field">
+          <span class="field-label">Mode</span>
+          <select id="modeSelect">
+            <option value="live" selected>Live Market (Real-Time)</option>
+            <option value="replay">Replay (Last 3h Scoring)</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span class="field-label">Hazard λ</span>
+          <select id="hazardSelect">
+            <option value="12">12 bars (1 hr)</option>
+            <option value="36" selected>36 bars (3 hrs)</option>
+            <option value="78">78 bars (1 day)</option>
+          </select>
+        </label>
+
+        <label class="field" id="speedField" style="display: none;">
+          <span class="field-label">Speed</span>
+          <select id="speedSelect">
+            <option value="1200" selected>1x (1.2s)</option>
+            <option value="600">2x (0.6s)</option>
+            <option value="250">4x (0.25s)</option>
+          </select>
+        </label>
+
+        <label class="toggle-pill" title="Enable volume-adaptive BOCPD hazard, volume-weighted Bayesian updates, and OHLCV order-flow signals">
+          <input id="volAdaptiveToggle" type="checkbox" checked />
+          <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+          <span class="toggle-text">Vol &amp; Flow</span>
+        </label>
+
+        <details class="settings-disclosure">
+          <summary class="btn ghost icon-btn" title="CORS Proxy Settings">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" stroke="currentColor" stroke-width="1.8" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.8" />
+            </svg>
+            <span>Proxy</span>
+          </summary>
+          <div class="settings-panel">
+            <label class="settings-field">
+              <span>Custom CORS Proxy Prefix (optional)</span>
+              <input id="proxyInput" type="url" placeholder="https://corsproxy.io/?" />
+            </label>
+            <p class="settings-hint">Used before built-in proxies when fetching live 5m Yahoo Finance bars.</p>
+          </div>
+        </details>
+      </div>
+
+      <div class="tool-group actions-group">
+        <button id="playBtn" class="btn primary">
+          <svg class="btn-icon" width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M4.5 2.75L13 8L4.5 13.25V2.75Z" />
+          </svg>
+          <span class="btn-label">Start Live Poll</span>
+        </button>
+        <button id="stepBtn" class="btn">
+          <svg class="btn-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3.5 3.5L9.5 8L3.5 12.5V3.5Z" fill="currentColor" />
+            <path d="M12 3.5V12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <span>+1 Bar (5m)</span>
+        </button>
+        <button id="resetBtn" class="btn ghost" title="Reset replay">
+          <svg class="btn-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M2.75 8A5.25 5.25 0 1 1 4.3 11.7M2.75 8V4.75M2.75 8H6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Reset</span>
+        </button>
+        <div class="status-pill">
+          <span id="statusDot" class="status-dot" aria-hidden="true"></span>
+          <span id="statusText" class="status-text">Initializing…</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="metrics-strip" aria-label="Key market and BOCPD telemetry">
+      <article class="metric-box hero-metric" id="priceMetricBox">
+        <div class="m-head">
+          <span class="m-label"><span id="activeTickerLabel" class="ticker-tag">TSLA</span> Last Price</span>
+          <span id="lastBarTime" class="m-meta">—</span>
+        </div>
+        <div class="m-val-row">
+          <span id="currentPrice" class="m-val">—</span>
+          <span id="priceChange" class="badge neutral">—</span>
+        </div>
+        <div class="m-foot" id="sessionDeltaText">Awaiting market bars…</div>
+      </article>
+
+      <article class="metric-box">
+        <div class="m-head">
+          <span class="m-label">BOCPD Run Length</span>
+          <span id="regimeStateBadge" class="badge neutral">—</span>
+        </div>
+        <div class="m-val-row">
+          <span id="runLengthVal" class="m-val">—</span>
+        </div>
+        <div class="meter-track" aria-hidden="true">
+          <div id="runLengthBar" class="meter-fill blue" style="width: 0%"></div>
+        </div>
+      </article>
+
+      <article class="metric-box" id="cpMetricBox">
+        <div class="m-head">
+          <span class="m-label">Changepoint P(r = 0)</span>
+          <span id="shiftCountLabel" class="m-meta">0 shifts</span>
+        </div>
+        <div class="m-val-row">
+          <span id="cpProbVal" class="m-val">—</span>
+        </div>
+        <div class="meter-track" aria-hidden="true">
+          <div id="cpProbBar" class="meter-fill amber" style="width: 0%"></div>
+        </div>
+        <div class="m-foot" id="adaptiveHazardNote">Effective λ: —</div>
+      </article>
+
+      <article class="metric-box" id="orderFlowMetricBox">
+        <div class="m-head">
+          <span class="m-label">Order Flow &amp; Rel. Vol</span>
+          <span id="orderFlowBadge" class="badge neutral">—</span>
+        </div>
+        <div class="m-val-row">
+          <span id="relVolVal" class="m-val">—</span>
+          <span id="cmfBadge" class="badge neutral">CMF —</span>
+        </div>
+        <div class="bipolar-track" aria-hidden="true">
+          <div class="bipolar-mid"></div>
+          <div id="orderFlowBar" class="bipolar-fill" style="left: 50%; width: 0%"></div>
+        </div>
+        <div class="m-foot" id="vwapFootText">VWAP: —</div>
+      </article>
+
+      <article class="metric-box">
+        <div class="m-head">
+          <span class="m-label">Predicted Volatility</span>
+          <span id="volRegimeBadge" class="badge neutral">—</span>
+        </div>
+        <div class="m-val-row">
+          <span id="predVolVal" class="m-val">—</span>
+        </div>
+        <div class="m-foot" id="ensembleHitSummary">Ensemble hit rate: —</div>
+      </article>
+    </section>
+
+    <section class="chart-panel">
+      <div class="chart-header">
+        <div class="chart-title-wrap">
+          <h2>5-Minute Price, Forecast &amp; Historical Prediction Error</h2>
+          <span class="chart-subtitle">Hover chart to compare actual vs. past predicted values · Click legend items to toggle layers</span>
+        </div>
+        <div class="chart-controls-right">
+          <div class="pill-controls-row">
+            <div class="horizon-pills" id="sideFilterPills" role="group" aria-label="Filter scored calls by trade side">
+              <span class="hp-label">Side</span>
+              <button type="button" class="hp-btn active" data-side="both" aria-pressed="true">Both</button>
+              <button type="button" class="hp-btn" data-side="long" aria-pressed="false">Long</button>
+              <button type="button" class="hp-btn" data-side="short" aria-pressed="false">Short</button>
+            </div>
+            <div class="horizon-pills" id="errorHorizonPills" role="group" aria-label="Historical error horizon">
+              <span class="hp-label">Horizon</span>
+              <button type="button" class="hp-btn" data-horizon="1">+5m</button>
+              <button type="button" class="hp-btn active" data-horizon="3" aria-pressed="true">+15m</button>
+              <button type="button" class="hp-btn" data-horizon="4">+20m</button>
+              <button type="button" class="hp-btn" data-horizon="6">+30m</button>
+              <button type="button" class="hp-btn" data-horizon="12">+60m</button>
+            </div>
+          </div>
+          <div class="legend" id="chartLegend" role="group" aria-label="Toggle chart series">
+            <button type="button" class="legend-item active" data-series="price" aria-pressed="true"><i class="dot price"></i>Actual</button>
+            <button type="button" class="legend-item active" data-series="pastPred" aria-pressed="true"><i class="dot past-pred"></i>Past Predicted &amp; Error</button>
+            <button type="button" class="legend-item active" data-series="ensemble" aria-pressed="true"><i class="dot ens"></i>Ensemble</button>
+            <button type="button" class="legend-item active" data-series="bocpd" aria-pressed="true"><i class="dot bocpd"></i>BOCPD (±1σ/2σ)</button>
+            <button type="button" class="legend-item active" data-series="orderFlow" aria-pressed="true"><i class="dot flow"></i>OrderFlow</button>
+            <button type="button" class="legend-item active" data-series="ema" aria-pressed="true"><i class="dot ema"></i>EMA+Vol</button>
+            <button type="button" class="legend-item active" data-series="ar1" aria-pressed="true"><i class="dot ar1"></i>AR(1)</button>
+            <button type="button" class="legend-item active" data-series="shifts" aria-pressed="true"><i class="dot shift"></i>Shifts</button>
+            <button type="button" class="legend-item active" data-series="markers" aria-pressed="true"><i class="dot ok"></i>Scored</button>
+          </div>
+        </div>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="forecastChart" aria-label="5-minute intraday stock price, multi-horizon forecast, and historical prediction error chart"></canvas>
+      </div>
+      <div class="error-summary-bar" id="errorSummaryBar" aria-label="Asymmetric directional error summary">
+        <div class="err-stat">
+          <span class="err-stat-label">Asym. Loss (vs. MAE)</span>
+          <span class="err-stat-val" id="errAsymStat">—</span>
+        </div>
+        <div class="err-stat">
+          <span class="err-stat-label">Avg Dir. Edge (d × r)</span>
+          <span class="err-stat-val" id="errEdgeStat">—</span>
+        </div>
+        <div class="err-stat">
+          <span class="err-stat-label">Long (UP) Edge · PF</span>
+          <span class="err-stat-val" id="errLongStat">—</span>
+        </div>
+        <div class="err-stat">
+          <span class="err-stat-label">Short (DOWN) Edge · PF</span>
+          <span class="err-stat-val" id="errShortStat">—</span>
+        </div>
+        <div class="err-stat">
+          <span class="err-stat-label">Outcome Split</span>
+          <span class="err-stat-val" id="errSplitStat">—</span>
+        </div>
+      </div>
+    </section>
+
+    <section aria-label="Multi-horizon ensemble forecasts">
+      <div class="section-heading">
+        <h3>Horizon Price Targets</h3>
+        <span class="section-sub">Ensemble projection vs. BOCPD ±1σ uncertainty band</span>
+      </div>
+      <div id="horizonCards" class="horizon-cards"></div>
+    </section>
+
+    <section class="tables-grid">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>Model Accuracy Scorecard &amp; Adaptive Weights</h3>
+            <p class="panel-sub">Directional hit rate, asymmetric loss, and online Hedge weights</p>
+          </div>
+          <span id="totalScoredBadge" class="badge neutral">0 scored</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Weight</th>
+                <th>+5m</th>
+                <th>+15m</th>
+                <th>+20m</th>
+                <th>+30m</th>
+                <th>+60m</th>
+                <th>Asym Loss</th>
+                <th>Hit Rate</th>
+              </tr>
+            </thead>
+            <tbody id="scorecardBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>Live Prediction Ledger</h3>
+            <p class="panel-sub">Most recent Ensemble forecasts and realized outcomes</p>
+          </div>
+          <span id="ledgerFilterNote" class="badge neutral">Ensemble · Latest 25</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Horizon</th>
+                <th>Entry</th>
+                <th>Predicted</th>
+                <th>Actual</th>
+                <th>Dir. Edge</th>
+                <th>Outcome</th>
+              </tr>
+            </thead>
+            <tbody id="ledgerBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>
