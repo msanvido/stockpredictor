@@ -32,6 +32,9 @@ function parseYahooChart(json, symbol) {
   if (!quote) return null;
 
   const bars = [];
+  let lastRawClose = null;
+  let lastRawTime = 0;
+
   for (let i = 0; i < ts.length; i++) {
     const close = quote.close?.[i];
     const open = quote.open?.[i];
@@ -42,6 +45,8 @@ function parseYahooChart(json, symbol) {
     const barHigh = high ?? close;
     const barLow = low ?? close;
     const barVol = quote.volume?.[i] ?? 0;
+    lastRawClose = close;
+    lastRawTime = barTime;
 
     // Yahoo Finance often appends an in-progress mid-bar quote (e.g., 3:34 after 3:30).
     // Merge it into the current 5m bar instead of creating a phantom extra bar.
@@ -65,10 +70,23 @@ function parseYahooChart(json, symbol) {
   }
 
   if (bars.length < 30) return null;
+  const regTimeMs = (result.meta?.regularMarketTime || 0) * 1000;
+  const liveTime = Math.max(regTimeMs, lastRawTime) || bars[bars.length - 1].time;
+  const livePrice =
+    lastRawTime >= regTimeMs && lastRawClose != null
+      ? lastRawClose
+      : result.meta?.regularMarketPrice ?? bars[bars.length - 1].close;
+
   return {
     ticker: symbol,
     source: 'Yahoo Finance (Live 5m)',
     currency: result.meta?.currency || 'USD',
+    quote: {
+      livePrice,
+      liveTime,
+      regularMarketPrice: result.meta?.regularMarketPrice ?? null,
+      previousClose: result.meta?.previousClose ?? result.meta?.chartPreviousClose ?? null,
+    },
     bars,
   };
 }
@@ -125,11 +143,19 @@ export async function fetchIntradayBars(ticker, customProxy = '') {
   }
 
   // 4. Fallback: generate realistic 5-day 5m regime-switching intraday bars
+  const synthBars = generateSyntheticBars(symbol, 300);
+  const lastSynth = synthBars[synthBars.length - 1];
   return {
     ticker: symbol,
     source: 'Simulated Feed (Offline Fallback)',
     currency: 'USD',
-    bars: generateSyntheticBars(symbol, 300),
+    quote: {
+      livePrice: lastSynth.close,
+      liveTime: lastSynth.time,
+      regularMarketPrice: lastSynth.close,
+      previousClose: synthBars[Math.max(0, synthBars.length - 78)].close,
+    },
+    bars: synthBars,
   };
 }
 

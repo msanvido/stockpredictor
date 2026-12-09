@@ -151,6 +151,8 @@ class StockPredictorApp {
     this.scoredMarkers = [];
     this.lastState = null;
     this.lastVolScale = 1.0;
+    this.liveQuote = null;
+    this.dataSource = '';
     this.loadSeq = 0;
 
     this.chart = new StockForecastChart(document.getElementById('forecastChart'));
@@ -438,6 +440,9 @@ class StockPredictorApp {
       const data = await fetchIntradayBars(symbol, customProxy);
       if (seq !== this.loadSeq) return; // ignore stale fetch from an earlier ticker click
 
+      this.liveQuote = data.quote || null;
+      this.dataSource = data.source || '';
+
       // Keep up to the most recent 320 bars so BOCPD & scoring stay fast and responsive
       this.allBars = data.bars.length > 320 ? data.bars.slice(-320) : data.bars;
 
@@ -625,6 +630,8 @@ class StockPredictorApp {
     } else {
       const customProxy = document.getElementById('proxyInput')?.value || '';
       const data = await fetchIntradayBars(this.activeTicker, customProxy);
+      this.liveQuote = data.quote || this.liveQuote;
+      this.dataSource = data.source || this.dataSource;
       const lastVisible = this.visibleBars[this.visibleBars.length - 1];
       const lastVisibleTime = lastVisible?.time || 0;
       const newer = data.bars.filter((b) => b.time > lastVisibleTime);
@@ -639,6 +646,7 @@ class StockPredictorApp {
         return;
       } else {
         this.setStatus(`Live · up to date (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})`, data.source);
+        if (this.lastState) this.renderDashboard(this.lastState, this.lastVolScale, false);
         return;
       }
     }
@@ -731,18 +739,50 @@ class StockPredictorApp {
       adaptiveWeights
     );
 
-    // 1. Price KPI
-    document.getElementById('currentPrice').textContent = `$${lastBar.close.toFixed(2)}`;
-    const chgPct = ((lastBar.close / prevBar.close) - 1) * 100;
+    // 1. Price KPI (with real-time price & full date/time)
+    const isLiveFeed = this.dataSource.toLowerCase().includes('yahoo') || this.dataSource.toLowerCase().includes('live');
+    const rtPrice = this.liveQuote?.livePrice ?? lastBar.close;
+    const rtTimeMs = this.liveQuote?.liveTime ?? lastBar.time;
+    const displayPrice = this.mode === 'live' ? rtPrice : lastBar.close;
+    const displayTimeMs = this.mode === 'live' ? rtTimeMs : lastBar.time;
+
+    document.getElementById('currentPrice').textContent = `$${displayPrice.toFixed(2)}`;
+    const chgPct = ((displayPrice / prevBar.close) - 1) * 100;
     const chgEl = document.getElementById('priceChange');
     chgEl.textContent = `${chgPct >= 0 ? '▲ +' : '▼ '}${chgPct.toFixed(2)}%`;
     chgEl.className = `badge ${chgPct >= 0 ? 'up' : 'down'}`;
 
-    const lastTimeStr = new Date(lastBar.time).toLocaleTimeString([], {
+    const dateTimeStr = new Date(displayTimeMs).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
+      second: this.mode === 'live' ? '2-digit' : undefined,
     });
-    document.getElementById('lastBarTime').textContent = `${lastTimeStr} · 5m bar`;
+    document.getElementById('lastBarTime').textContent = dateTimeStr;
+
+    const liveQuoteRow = document.getElementById('liveQuoteRow');
+    if (liveQuoteRow) {
+      const prevClose = this.liveQuote?.previousClose;
+      const dayPct = prevClose ? ((rtPrice / prevClose) - 1) * 100 : null;
+      const dayPart =
+        dayPct !== null
+          ? ` (<span class="${dayPct >= 0 ? 'text-up' : 'text-down'}">Day ${dayPct >= 0 ? '+' : ''}${dayPct.toFixed(2)}%</span>)`
+          : '';
+      const tagHtml = isLiveFeed ? '<span class="live-tag">LIVE</span>' : '<span class="muted">SIM</span> ';
+      if (this.mode === 'live') {
+        liveQuoteRow.innerHTML = `${tagHtml}Real-time $${rtPrice.toFixed(2)}${dayPart}`;
+      } else {
+        const rtDateShort = new Date(rtTimeMs).toLocaleString([], {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+        liveQuoteRow.innerHTML = `${tagHtml}Live now $${rtPrice.toFixed(2)}${dayPart} · ${rtDateShort}`;
+      }
+    }
 
     const sessionPct = ((lastBar.close / windowStartBar.close) - 1) * 100;
     const sessionDeltaEl = document.getElementById('sessionDeltaText');

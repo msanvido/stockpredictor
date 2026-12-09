@@ -786,6 +786,26 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .live-quote-row {
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 0.73rem;
+  }
+
+  .live-tag {
+    display: inline-block;
+    padding-block: 1px;
+    padding-inline: 5px;
+    margin-inline-end: 4px;
+    border-radius: 4px;
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    background: var(--up-soft);
+    color: var(--up-bright);
+    border: 1px solid var(--up-border);
+  }
+
   .meter-track {
     inline-size: 100%;
     block-size: 5px;
