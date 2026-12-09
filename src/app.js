@@ -872,8 +872,8 @@ class StockPredictorApp {
       const hasInWindow = allHorizonErrors.some((e) => e.barIdx >= startIdx);
       if (!hasInWindow) {
         const latestEodBarIdx = allHorizonErrors[allHorizonErrors.length - 1].barIdx;
-        const needed = Math.min(this.visibleBars.length, Math.max(160, this.visibleBars.length - latestEodBarIdx + 60));
-        visibleHistory = Math.min(220, needed);
+        const needed = Math.min(this.visibleBars.length, Math.max(160, this.visibleBars.length - latestEodBarIdx + 40));
+        visibleHistory = needed;
         startIdx = Math.max(0, this.visibleBars.length - visibleHistory);
       }
     }

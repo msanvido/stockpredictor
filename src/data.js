@@ -9,6 +9,8 @@ const PROXIES = [
   (url) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
 ];
 
+let publicProxiesDownUntil = 0;
+
 async function fetchJsonWithTimeout(url, timeoutMs = 3500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -105,18 +107,21 @@ export async function fetchIntradayBars(ticker, customProxy = '') {
   }
 
   // 3. Race public CORS proxies in parallel with a tight timeout so static hosting never hangs
-  try {
-    const parsed = await Promise.any(
-      PROXIES.map(async (buildUrl) => {
-        const json = await fetchJsonWithTimeout(buildUrl(targetUrl), 2800);
-        const result = parseYahooChart(json, symbol);
-        if (!result) throw new Error('Invalid Yahoo payload');
-        return result;
-      })
-    );
-    if (parsed) return parsed;
-  } catch {
-    // All public proxies failed or timed out
+  if (Date.now() >= publicProxiesDownUntil) {
+    try {
+      const parsed = await Promise.any(
+        PROXIES.map(async (buildUrl) => {
+          const json = await fetchJsonWithTimeout(buildUrl(targetUrl), 2500);
+          const result = parseYahooChart(json, symbol);
+          if (!result) throw new Error('Invalid Yahoo payload');
+          return result;
+        })
+      );
+      if (parsed) return parsed;
+    } catch {
+      // Short circuit-breaker so switching tickers stays instant when public proxies are down
+      publicProxiesDownUntil = Date.now() + 60_000;
+    }
   }
 
   // 4. Fallback: generate realistic 5-day 5m regime-switching intraday bars
