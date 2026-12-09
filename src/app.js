@@ -186,14 +186,22 @@ class StockPredictorApp {
 
     document.getElementById('hazardSelect').addEventListener('change', (e) => {
       this.hazardLambda = Number(e.target.value);
-      this.rebuildAndScore();
+      this.recomputeWithIndicator(
+        'Recomputing predictions…',
+        `Updating BOCPD hazard λ = ${this.hazardLambda} bars & re-scoring`
+      );
     });
 
     const volAdaptiveToggle = document.getElementById('volAdaptiveToggle');
     if (volAdaptiveToggle) {
       volAdaptiveToggle.addEventListener('change', (e) => {
         this.volumeAdaptive = e.target.checked;
-        this.rebuildAndScore();
+        this.recomputeWithIndicator(
+          'Recomputing predictions…',
+          this.volumeAdaptive
+            ? 'Enabling Volume-Adaptive BOCPD & OrderFlow signals'
+            : 'Switching to price-only BOCPD baseline'
+        );
       });
     }
 
@@ -354,6 +362,49 @@ class StockPredictorApp {
     }
   }
 
+  setLoadingState(active, title = 'Loading market data…', detail = '') {
+    const shell = document.querySelector('.app-shell');
+    const topBar = document.getElementById('topProgressBar');
+    const overlay = document.getElementById('chartLoadingOverlay');
+    const titleEl = document.getElementById('loadingTitle');
+    const detailEl = document.getElementById('loadingDetail');
+    const statusDot = document.getElementById('statusDot');
+
+    if (shell) shell.classList.toggle('is-loading', active);
+    if (topBar) topBar.classList.toggle('active', active);
+    if (overlay) overlay.hidden = !active;
+    if (active) {
+      if (titleEl) titleEl.textContent = title;
+      if (detailEl) detailEl.textContent = detail;
+    }
+    if (statusDot) {
+      statusDot.classList.toggle('loading', active);
+      statusDot.classList.toggle('active', !active && this.isPlaying);
+    }
+  }
+
+  nextPaintFrame() {
+    return new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    });
+  }
+
+  async recomputeWithIndicator(title, detail) {
+    if (this.visibleBars.length < 25) return;
+    const seq = ++this.loadSeq;
+    this.setLoadingState(true, title, detail);
+    this.setStatus('Recomputing models…');
+    await this.nextPaintFrame();
+    if (seq !== this.loadSeq) return;
+    this.rebuildAndScore();
+    this.setLoadingState(false);
+    this.setStatus(
+      this.mode === 'replay'
+        ? `Ready · ${this.replayQueue.length} bars queued`
+        : `Live · ${this.visibleBars.length} bars`
+    );
+  }
+
   setStatus(text, sourceText = '') {
     document.getElementById('statusText').textContent = text;
     if (sourceText) {
@@ -376,31 +427,52 @@ class StockPredictorApp {
     this.renderTickerPills();
     document.getElementById('activeTickerLabel').textContent = symbol;
     this.setStatus(`Fetching 5m history for ${symbol}…`);
-
-    const customProxy = document.getElementById('proxyInput')?.value || '';
-    const data = await fetchIntradayBars(symbol, customProxy);
-    if (seq !== this.loadSeq) return; // ignore stale fetch from an earlier ticker click
-
-    // Keep up to the most recent 320 bars so BOCPD & scoring stay fast and responsive
-    this.allBars = data.bars.length > 320 ? data.bars.slice(-320) : data.bars;
-
-    if (this.mode === 'replay' && this.allBars.length > 90) {
-      const split = this.allBars.length - 36;
-      this.visibleBars = this.allBars.slice(0, split);
-      this.replayQueue = this.allBars.slice(split);
-    } else {
-      this.visibleBars = [...this.allBars];
-      this.replayQueue = [];
-    }
-
-    this.setStatus(
-      this.mode === 'replay'
-        ? `Ready · ${this.replayQueue.length} bars queued`
-        : `Live · ${this.visibleBars.length} bars`,
-      data.source
+    this.setLoadingState(
+      true,
+      `Loading ${symbol} market data…`,
+      'Fetching 5-minute intraday bars'
     );
 
-    this.rebuildAndScore();
+    try {
+      const customProxy = document.getElementById('proxyInput')?.value || '';
+      const data = await fetchIntradayBars(symbol, customProxy);
+      if (seq !== this.loadSeq) return; // ignore stale fetch from an earlier ticker click
+
+      // Keep up to the most recent 320 bars so BOCPD & scoring stay fast and responsive
+      this.allBars = data.bars.length > 320 ? data.bars.slice(-320) : data.bars;
+
+      if (this.mode === 'replay' && this.allBars.length > 90) {
+        const split = this.allBars.length - 36;
+        this.visibleBars = this.allBars.slice(0, split);
+        this.replayQueue = this.allBars.slice(split);
+      } else {
+        this.visibleBars = [...this.allBars];
+        this.replayQueue = [];
+      }
+
+      // Phase 2: visibly indicate prediction recomputation before running BOCPD + Ensemble
+      this.setStatus(`Recomputing ${symbol} predictions…`, data.source);
+      this.setLoadingState(
+        true,
+        `Recomputing ${symbol} predictions…`,
+        `Running BOCPD, OrderFlow & Adaptive Ensemble (${this.visibleBars.length} bars)`
+      );
+      await this.nextPaintFrame();
+      if (seq !== this.loadSeq) return;
+
+      this.rebuildAndScore();
+
+      this.setStatus(
+        this.mode === 'replay'
+          ? `Ready · ${this.replayQueue.length} bars queued`
+          : `Live · ${this.visibleBars.length} bars`,
+        data.source
+      );
+    } finally {
+      if (seq === this.loadSeq) {
+        this.setLoadingState(false);
+      }
+    }
   }
 
   rebuildAndScore() {

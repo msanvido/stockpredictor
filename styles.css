@@ -130,6 +130,34 @@
     z-index: 0;
   }
 
+  .top-progress-bar {
+    position: fixed;
+    inset-block-start: 0;
+    inset-inline: 0;
+    block-size: 2.5px;
+    z-index: 50;
+    pointer-events: none;
+    opacity: 0;
+    background: linear-gradient(90deg var(--in-oklab), transparent, var(--cyan), var(--blue-bright), var(--up-bright), transparent);
+    background-size: 200% 100%;
+    transition: opacity 180ms ease;
+  }
+
+  .top-progress-bar.active {
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .top-progress-bar.active {
+      animation: progress-sweep 1.15s linear infinite;
+    }
+  }
+
+  @keyframes progress-sweep {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+
   :where(a, button, input, select, summary, [tabindex]):focus-visible {
     outline: 2px solid var(--blue-bright);
     outline-offset: 2px;
@@ -635,6 +663,17 @@
     box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
   }
 
+  .status-dot.loading {
+    background: var(--cyan);
+    box-shadow: 0 0 8px rgba(34, 211, 238, 0.85);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .status-dot.loading {
+      animation: pulse-live 1s ease-in-out infinite;
+    }
+  }
+
   .status-text {
     font-size: 0.76rem;
     color: var(--text-secondary);
@@ -1008,12 +1047,94 @@
   .dot.ok { background: linear-gradient(135deg, var(--up) 50%, var(--down) 50%); }
 
   .canvas-wrap {
+    position: relative;
     inline-size: 100%;
     block-size: clamp(410px, 54dvh, 520px);
     border-radius: var(--radius-md);
     background: radial-gradient(ellipse at 50% 0%, rgba(30, 41, 59, 0.25), rgba(7, 11, 20, 0.55));
     border: 1px solid rgba(148, 163, 184, 0.08);
     padding: 4px;
+    overflow: clip;
+  }
+
+  .chart-loading-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 10;
+    display: grid;
+    place-items: center;
+    background: rgba(7, 11, 20, 0.68);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    transition: opacity 180ms ease;
+  }
+
+  .chart-loading-overlay[hidden] {
+    display: none;
+  }
+
+  .loading-card {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding-block: 14px;
+    padding-inline: 20px;
+    border-radius: var(--radius-md);
+    background: rgba(15, 23, 42, 0.94);
+    border: 1px solid rgba(96, 165, 250, 0.34);
+    box-shadow: 0 18px 40px -12px rgba(0, 0, 0, 0.75), 0 0 24px -6px rgba(34, 211, 238, 0.28);
+  }
+
+  .loading-spinner {
+    inline-size: 26px;
+    block-size: 26px;
+    border-radius: 50%;
+    border: 2.5px solid rgba(148, 163, 184, 0.22);
+    border-block-start-color: var(--cyan);
+    border-inline-end-color: var(--blue-bright);
+    flex-shrink: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .loading-spinner {
+      animation: spin 750ms linear infinite;
+    }
+  }
+
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+
+  .loading-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .loading-copy strong {
+    font-size: 0.88rem;
+    font-weight: 650;
+    color: var(--text-primary);
+    letter-spacing: -0.01em;
+  }
+
+  .loading-copy span {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+  }
+
+  .app-shell.is-loading .metrics-strip,
+  .app-shell.is-loading .horizon-cards,
+  .app-shell.is-loading .tables-grid {
+    opacity: 0.52;
+    transition: opacity 180ms ease;
+  }
+
+  .metrics-strip,
+  .horizon-cards,
+  .tables-grid {
+    transition: opacity 220ms ease;
   }
 
   .error-summary-bar {

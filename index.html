@@ -12,6 +12,7 @@
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
+  <div id="topProgressBar" class="top-progress-bar" aria-hidden="true"></div>
 
   <div class="app-shell">
     <header class="topbar">
@@ -233,6 +234,15 @@
       </div>
       <div class="canvas-wrap">
         <canvas id="forecastChart" aria-label="5-minute intraday stock price, multi-horizon forecast, and historical prediction error chart"></canvas>
+        <div id="chartLoadingOverlay" class="chart-loading-overlay" role="status" aria-live="polite" hidden>
+          <div class="loading-card">
+            <div class="loading-spinner" aria-hidden="true"></div>
+            <div class="loading-copy">
+              <strong id="loadingTitle">Loading market data…</strong>
+              <span id="loadingDetail">Fetching 5-minute intraday bars &amp; computing forecasts</span>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="error-summary-bar" id="errorSummaryBar" aria-label="Asymmetric directional error summary">
         <div class="err-stat">
