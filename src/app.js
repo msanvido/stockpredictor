@@ -7,7 +7,7 @@ import {
   evaluateDirectionalOutcome,
   buildEnsembleForecast,
 } from './models.js';
-import { fetchIntradayBars, generateNextTick } from './data.js';
+import { fetchIntradayBars } from './data.js';
 import { StockForecastChart } from './chart.js';
 
 const HORIZON_KEYS = ['5m', '15m', '30m', '60m', 'eod'];
@@ -215,6 +215,13 @@ class StockPredictorApp {
     });
 
     document.getElementById('playBtn').addEventListener('click', () => {
+      if (!this.isPlaying && this.mode === 'replay' && this.replayQueue.length === 0 && this.allBars.length > 90) {
+        // Restart replay from -3h if user hits Play after finishing
+        const split = this.allBars.length - 36;
+        this.visibleBars = this.allBars.slice(0, split);
+        this.replayQueue = this.allBars.slice(split);
+        this.rebuildAndScore();
+      }
       this.isPlaying = !this.isPlaying;
       this.updatePlayButton();
       if (this.isPlaying) {
@@ -350,13 +357,25 @@ class StockPredictorApp {
 
   updatePlayButton() {
     const btn = document.getElementById('playBtn');
+    const isFinishedReplay = this.mode === 'replay' && !this.isPlaying && this.replayQueue.length === 0 && this.allBars.length > 90;
     const label = this.isPlaying
       ? 'Pause'
       : this.mode === 'replay'
-      ? 'Play Replay'
+      ? isFinishedReplay
+        ? 'Replay Again'
+        : 'Play Replay'
       : 'Start Live Poll';
     btn.innerHTML = `${this.isPlaying ? PAUSE_ICON : PLAY_ICON}<span class="btn-label">${label}</span>`;
     btn.classList.toggle('playing', this.isPlaying);
+
+    const stepBtn = document.getElementById('stepBtn');
+    if (stepBtn) {
+      const span = stepBtn.querySelector('span');
+      if (span) {
+        span.textContent = this.mode === 'replay' ? '+1 Bar (5m)' : 'Refresh Now';
+      }
+      stepBtn.disabled = this.mode === 'replay' && this.replayQueue.length === 0;
+    }
 
     const statusDot = document.getElementById('statusDot');
     if (statusDot) {
@@ -466,6 +485,7 @@ class StockPredictorApp {
       if (seq !== this.loadSeq) return;
 
       this.rebuildAndScore();
+      this.updatePlayButton();
 
       this.setStatus(
         this.mode === 'replay'
@@ -625,7 +645,10 @@ class StockPredictorApp {
       if (this.replayQueue.length > 0) {
         nextBar = this.replayQueue.shift();
       } else {
-        nextBar = generateNextTick(this.visibleBars[this.visibleBars.length - 1]);
+        // Reached the latest real bar (NOW) — stop replay instead of fabricating future bars
+        this.stopTimer();
+        this.setStatus('Replay complete · Caught up to NOW');
+        return;
       }
     } else {
       const customProxy = document.getElementById('proxyInput')?.value || '';
@@ -677,11 +700,12 @@ class StockPredictorApp {
     this.recordPredictionsAtBar(i, nextBar, volScale, state.predStd);
 
     if (this.mode === 'replay') {
-      this.setStatus(
-        this.replayQueue.length > 0
-          ? `Replaying · ${this.replayQueue.length} bars left`
-          : 'Live Sim Tick Mode'
-      );
+      if (this.replayQueue.length > 0) {
+        this.setStatus(`Replaying · ${this.replayQueue.length} bars left`);
+      } else {
+        this.stopTimer();
+        this.setStatus('Replay complete · Caught up to NOW');
+      }
     }
     this.renderDashboard(state, volScale, true);
   }

@@ -605,6 +605,11 @@
     scale: 0.97;
   }
 
+  .btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
   .btn.ghost {
     background: transparent;
     border-color: var(--border-subtle);
