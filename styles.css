@@ -45,6 +45,8 @@
     --amber-soft: rgba(245, 158, 11, 0.16);
     --purple: #a855f7;
     --pink: #f472b6;
+    --teal: #14b8a6;
+    --orange: #fb923c;
 
     --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -1066,6 +1068,8 @@
   .dot.ens { background: var(--up-bright); box-shadow: 0 0 6px rgba(52, 211, 153, 0.6); }
   .dot.bocpd { background: var(--blue-bright); box-shadow: 0 0 6px rgba(96, 165, 250, 0.6); }
   .dot.flow { background: var(--pink); box-shadow: 0 0 6px rgba(244, 114, 182, 0.55); }
+  .dot.ougarch { background: var(--teal); box-shadow: 0 0 6px rgba(20, 184, 166, 0.55); }
+  .dot.hmm { background: var(--orange); box-shadow: 0 0 6px rgba(251, 146, 60, 0.55); }
   .dot.ema { background: var(--amber); }
   .dot.ar1 { background: var(--purple); }
   .dot.shift { background: transparent; border: 1.5px dashed var(--amber); }
@@ -1354,6 +1358,49 @@
     align-items: center;
     padding-block-start: 6px;
     border-block-start: 1px solid var(--border-subtle);
+  }
+
+  .hc-risk {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 0.69rem;
+    color: var(--text-muted);
+  }
+
+  /* Quant Diagnostics Strip */
+  .quant-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 12px;
+  }
+
+  .quant-box {
+    padding-block: 13px;
+    padding-inline: 16px;
+    gap: 6px;
+  }
+
+  .m-val.sm-val {
+    font-size: clamp(1.12rem, 1.02rem + 0.35vw, 1.32rem);
+  }
+
+  .hmm-bar-track {
+    inline-size: 100%;
+    block-size: 5px;
+    border-radius: var(--radius-pill);
+    background: rgba(244, 63, 94, 0.45);
+    overflow: clip;
+    margin-block-start: 2px;
+  }
+
+  .hmm-bar-bull {
+    block-size: 100%;
+    border-radius: var(--radius-pill);
+    background: linear-gradient(90deg var(--in-oklab), var(--up), var(--cyan));
+    transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   /* Tables Grid */

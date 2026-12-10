@@ -1,14 +1,23 @@
 /**
- * Companion intraday forecasting models with Volume & Order-Flow features:
- * 1. OrderFlowTracker & OrderFlowModel:
- *    - Close Location Value (CLV): intrabar buying vs. selling pressure proxy
- *    - Relative Volume (relVol): causal ratio to rolling non-zero average volume
- *    - Chaikin Money Flow (CMF): 12-bar volume-weighted order-flow accumulation
- *    - Rolling Intraday VWAP (78-bar): volume-weighted fair value & stretch
- * 2. EMATrendModel: EMA momentum confirmed by relative volume + BOCPD vol scaling
- * 3. AR1MeanReversionModel: captures 5-min bid-ask bounce & reversion
- * 4. buildEnsembleForecast: blends BOCPD, EMA+Vol, OrderFlow, and AR(1)
+ * Companion intraday forecasting models with Volume, Order-Flow, and Quant Math
+ * (adapted from 51bodila/quant-trading-math Levels 5, 8, and 10):
+ * 1. OrderFlowModel: CLV + Relative Volume + CMF + Rolling Intraday VWAP
+ * 2. OUGarchModel (Level 5): Ornstein-Uhlenbeck Half-Life + GARCH(1,1) Vol
+ * 3. RegimeHMMModel (Level 10): 2-State Causal Gaussian Hidden Markov Model
+ * 4. EMATrendModel: EMA momentum confirmed by relative volume + BOCPD vol scaling
+ * 5. AR1MeanReversionModel: captures 5-min bid-ask bounce & reversion
+ * 6. AdaptiveEnsembleWeighter + buildEnsembleForecast: online Hedge blend
  */
+
+import {
+  autocorrelation,
+  fitOrnsteinUhlenbeck,
+  garchNextVariance,
+  garchLongRunVariance,
+  garchForecast,
+  fitGaussianHmm2State,
+  hmmFilterStep,
+} from './quantmath.js';
 
 export class OrderFlowModel {
   constructor({ cmfWindow = 12, vwapWindow = 78, volBaselineWindow = 24 } = {}) {
@@ -312,8 +321,260 @@ export function evaluateDirectionalOutcome(originPrice, predPrice, actualPrice) 
  * Dynamically re-weights base models using rolling Asymmetric Directional Loss
  * (heavily penalizing wrong-way calls, lightly penalizing favorable overshoots).
  */
+export class OUGarchModel {
+  constructor({ windowSize = 60, alpha = 0.09, beta = 0.86 } = {}) {
+    this.windowSize = windowSize;
+    this.alpha = alpha;
+    this.beta = beta;
+    this.reset();
+  }
+
+  reset() {
+    this.logPrices = [];
+    this.returns = [];
+    this.omega = 1e-6 * (1 - this.alpha - this.beta);
+    this.condVar = 1e-6;
+    this.prevRet = 0;
+    this.ou = { lambda: 0, intercept: 0, equilibrium: 0, halfLife: Infinity, r2: 0 };
+    this.rho1 = 0;
+  }
+
+  calibrateVariance(initReturns) {
+    if (!initReturns || initReturns.length < 5) return;
+    const n = initReturns.length;
+    const mean = initReturns.reduce((a, b) => a + b, 0) / n;
+    const v = initReturns.reduce((s, r) => s + (r - mean) ** 2, 0) / Math.max(1, n - 1);
+    const safeVar = Math.max(v, 1e-9);
+    this.omega = safeVar * (1 - this.alpha - this.beta);
+    this.condVar = safeVar;
+  }
+
+  update(price, logRet = null) {
+    if (price > 0) {
+      this.logPrices.push(Math.log(price));
+      if (this.logPrices.length > this.windowSize) {
+        this.logPrices.shift();
+      }
+    }
+    if (logRet !== null && Number.isFinite(logRet)) {
+      this.condVar = Math.max(
+        1e-10,
+        garchNextVariance(this.omega, this.alpha, this.beta, this.prevRet, this.condVar)
+      );
+      this.prevRet = logRet;
+      this.returns.push(logRet);
+      if (this.returns.length > this.windowSize) {
+        this.returns.shift();
+      }
+    }
+    if (this.logPrices.length >= 16) {
+      this.ou = fitOrnsteinUhlenbeck(this.logPrices);
+    }
+    if (this.returns.length >= 12) {
+      this.rho1 = autocorrelation(this.returns, 1);
+    }
+    return this.getTelemetry();
+  }
+
+  getTelemetry() {
+    const garchStd = Math.sqrt(Math.max(this.condVar, 1e-12));
+    const longRunStd = Math.sqrt(Math.max(garchLongRunVariance(this.omega, this.alpha, this.beta), 1e-12));
+    return {
+      garchStd,
+      longRunStd,
+      annGarchVol: garchStd * Math.sqrt(252 * 78) * 100,
+      annLongRunVol: longRunStd * Math.sqrt(252 * 78) * 100,
+      halfLifeBars: this.ou.halfLife,
+      halfLifeMin: Number.isFinite(this.ou.halfLife) ? this.ou.halfLife * 5 : Infinity,
+      lambda: this.ou.lambda,
+      equilibriumPrice: this.ou.equilibrium > 0 ? Math.exp(this.ou.equilibrium) : 0,
+      rho1: this.rho1,
+      isMeanReverting: Number.isFinite(this.ou.halfLife) && this.ou.halfLife >= 1.5 && this.ou.halfLife <= 90,
+    };
+  }
+
+  forecast(currentPrice, horizons = [1, 3, 6, 12]) {
+    const out = {};
+    const maxK = Math.max(
+      1,
+      ...horizons.map((h) => (typeof h === 'object' ? h.steps : h))
+    );
+    const varPath = garchForecast(this.omega, this.alpha, this.beta, this.condVar, maxK);
+    const cumVar = new Float64Array(maxK + 1);
+    for (let h = 1; h <= maxK; h++) {
+      cumVar[h] = cumVar[h - 1] + varPath[h - 1];
+    }
+
+    const logP = Math.log(Math.max(currentPrice, 1e-6));
+    const isReverting =
+      this.ou.lambda < -0.004 &&
+      Number.isFinite(this.ou.halfLife) &&
+      this.ou.halfLife >= 1.5 &&
+      this.ou.halfLife <= 90;
+
+    // Confidence damper for OU mean-reversion projection
+    const ouConfidence = Math.min(0.85, 0.35 + this.ou.r2 * 2.5);
+    const recentMean =
+      this.returns.length >= 6
+        ? this.returns.slice(-12).reduce((a, b) => a + b, 0) / Math.min(12, this.returns.length)
+        : 0;
+
+    for (const item of horizons) {
+      const key = typeof item === 'object' ? item.key : item;
+      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+      const sigmaK = Math.sqrt(Math.max(cumVar[k], 1e-12));
+
+      let logRetK = 0;
+      if (isReverting) {
+        const targetLogP =
+          this.ou.equilibrium + (logP - this.ou.equilibrium) * Math.exp(this.ou.lambda * k);
+        logRetK = (targetLogP - logP) * ouConfidence;
+      } else {
+        // Non-reverting regime: gentle damped drift scaled by autocorrelation regime
+        const damp = (1 - Math.pow(0.92, k)) / (1 - 0.92);
+        const momScale = this.rho1 > 0 ? 1 + Math.min(0.5, this.rho1) : 0.6;
+        logRetK = recentMean * damp * 0.45 * momScale;
+      }
+
+      const maxMove = sigmaK * 1.25;
+      logRetK = Math.max(-maxMove, Math.min(maxMove, logRetK));
+
+      out[key] = {
+        key,
+        steps: k,
+        minutes: k * 5,
+        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+        price: currentPrice * Math.exp(logRetK),
+        sigmaK,
+        direction: logRetK >= 0 ? 'UP' : 'DOWN',
+        expectedPct: (Math.exp(logRetK) - 1) * 100,
+      };
+    }
+    return out;
+  }
+}
+
+export class RegimeHMMModel {
+  constructor({ fitWindow = 120, refitEvery = 30 } = {}) {
+    this.fitWindow = fitWindow;
+    this.refitEvery = refitEvery;
+    this.reset();
+  }
+
+  reset() {
+    this.returns = [];
+    this.params = {
+      P: [
+        [0.88, 0.12],
+        [0.12, 0.88],
+      ],
+      means: [-0.0004, 0.0004],
+      stds: [0.003, 0.002],
+      pi0: [0.5, 0.5],
+    };
+    this.probs = [0.5, 0.5]; // [P(Bear), P(Bull)]
+    this.barsSinceFit = 0;
+    this.fitted = false;
+  }
+
+  update(logRet) {
+    if (!Number.isFinite(logRet)) return this.getTelemetry();
+
+    // Refit strictly on PRIOR returns before filtering current return (zero lookahead)
+    if (this.returns.length >= 30 && (!this.fitted || this.barsSinceFit >= this.refitEvery)) {
+      const trainSlice = this.returns.slice(-this.fitWindow);
+      this.params = fitGaussianHmm2State(trainSlice, 22);
+      // Run causal forward filter over recent past slice to align posterior state
+      let p = [...this.params.pi0];
+      const warmSlice = trainSlice.slice(-40);
+      for (let i = 0; i < warmSlice.length; i++) {
+        p = hmmFilterStep(warmSlice[i], p, this.params.P, this.params.means, this.params.stds);
+      }
+      this.probs = p;
+      this.barsSinceFit = 0;
+      this.fitted = true;
+    }
+
+    // Causal forward filter step on new observation
+    this.probs = hmmFilterStep(
+      logRet,
+      this.probs,
+      this.params.P,
+      this.params.means,
+      this.params.stds
+    );
+    this.returns.push(logRet);
+    if (this.returns.length > this.fitWindow + 40) {
+      this.returns.shift();
+    }
+    this.barsSinceFit += 1;
+    return this.getTelemetry();
+  }
+
+  getTelemetry() {
+    const [bearProb, bullProb] = this.probs;
+    const { P, means, stds } = this.params;
+    const isBull = bullProb >= bearProb;
+    const stayProb = isBull ? P[1][1] : P[0][0];
+    const expectedDurationBars = stayProb < 0.995 ? 1 / (1 - stayProb) : 200;
+    return {
+      bearProb,
+      bullProb,
+      regime: isBull ? 'Bull' : 'Bear',
+      expectedDurationBars,
+      means,
+      stds,
+      P,
+    };
+  }
+
+  forecast(currentPrice, horizons = [1, 3, 6, 12]) {
+    const out = {};
+    const { P, means, stds } = this.params;
+    const maxK = Math.max(
+      1,
+      ...horizons.map((h) => (typeof h === 'object' ? h.steps : h))
+    );
+
+    // Propagate Markov state distribution forward h = 1..maxK
+    const cumRet = new Float64Array(maxK + 1);
+    let p0 = this.probs[0];
+    let p1 = this.probs[1];
+    const blendStd = Math.max(1e-5, p0 * stds[0] + p1 * stds[1]);
+    // Shrink regime means gently to avoid over-extrapolation on noisy intraday samples
+    const shrink = 0.65;
+
+    for (let h = 1; h <= maxK; h++) {
+      const next0 = p0 * P[0][0] + p1 * P[1][0];
+      const next1 = p0 * P[0][1] + p1 * P[1][1];
+      p0 = next0;
+      p1 = next1;
+      const stepMean = (p0 * means[0] + p1 * means[1]) * shrink;
+      cumRet[h] = cumRet[h - 1] + stepMean;
+    }
+
+    for (const item of horizons) {
+      const key = typeof item === 'object' ? item.key : item;
+      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+      const maxMove = blendStd * Math.sqrt(k) * 1.15;
+      const logRetK = Math.max(-maxMove, Math.min(maxMove, cumRet[k]));
+
+      out[key] = {
+        key,
+        steps: k,
+        minutes: k * 5,
+        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+        price: currentPrice * Math.exp(logRetK),
+        direction: logRetK >= 0 ? 'UP' : 'DOWN',
+        expectedPct: (Math.exp(logRetK) - 1) * 100,
+      };
+    }
+    return out;
+  }
+}
+
 export class AdaptiveEnsembleWeighter {
-  constructor({ eta = 2.2, ewmaAlpha = 0.08, minWeight = 0.08 } = {}) {
+  constructor({ eta = 2.2, ewmaAlpha = 0.08, minWeight = 0.06 } = {}) {
     this.eta = eta;
     this.ewmaAlpha = ewmaAlpha;
     this.minWeight = minWeight;
@@ -339,14 +600,26 @@ export class AdaptiveEnsembleWeighter {
 
   getWeights(useOrderFlow = true) {
     const priors = useOrderFlow
-      ? { BOCPD: 0.30, OrderFlow: 0.30, 'EMA+Vol': 0.25, 'AR(1)': 0.15 }
-      : { BOCPD: 0.45, 'EMA+Vol': 0.35, 'AR(1)': 0.20 };
+      ? {
+          BOCPD: 0.22,
+          OrderFlow: 0.22,
+          'OU-GARCH': 0.18,
+          RegimeHMM: 0.14,
+          'EMA+Vol': 0.14,
+          'AR(1)': 0.10,
+        }
+      : {
+          BOCPD: 0.28,
+          'OU-GARCH': 0.22,
+          RegimeHMM: 0.16,
+          'EMA+Vol': 0.20,
+          'AR(1)': 0.14,
+        };
 
     const models = Object.keys(priors);
     const ready = models.every((m) => (this.counts[m] || 0) >= 3);
     if (!ready) return { ...priors };
 
-    // Shift losses by minimum for numerical stability
     const losses = models.map((m) => this.ewmaLoss[m]);
     const minLoss = Math.min(...losses);
     const raw = {};
@@ -359,7 +632,6 @@ export class AdaptiveEnsembleWeighter {
       sum += score;
     }
 
-    // Apply minWeight floor and re-normalize so ensemble stays diversified
     const weights = {};
     let normSum = 0;
     for (const m of models) {
@@ -376,38 +648,30 @@ export class AdaptiveEnsembleWeighter {
 
 export function buildEnsembleForecast(
   currentPrice,
-  bocpdFc,
-  emaFc,
-  ar1Fc,
-  orderFlowFc = null,
+  modelForecasts,
   horizons = [1, 3, 6, 12],
   weights = null
 ) {
   const out = {};
-  const w =
-    weights ||
-    (orderFlowFc
-      ? { BOCPD: 0.30, OrderFlow: 0.30, 'EMA+Vol': 0.25, 'AR(1)': 0.15 }
-      : { BOCPD: 0.45, 'EMA+Vol': 0.35, 'AR(1)': 0.20 });
+  const availableModels = Object.keys(modelForecasts).filter((m) => modelForecasts[m]);
+  if (availableModels.length === 0) return out;
 
   for (const item of horizons) {
     const key = typeof item === 'object' ? item.key : item;
     const k = Math.max(1, typeof item === 'object' ? item.steps : item);
-    const b = bocpdFc[key];
-    const e = emaFc[key];
-    const a = ar1Fc[key];
-    const f = orderFlowFc?.[key];
-    if (!b || !e || !a) continue;
 
-    const price = f
-      ? (w.BOCPD ?? 0.3) * b.price +
-        (w.OrderFlow ?? 0.3) * f.price +
-        (w['EMA+Vol'] ?? 0.25) * e.price +
-        (w['AR(1)'] ?? 0.15) * a.price
-      : (w.BOCPD ?? 0.45) * b.price +
-        (w['EMA+Vol'] ?? 0.35) * e.price +
-        (w['AR(1)'] ?? 0.2) * a.price;
+    let weightedPrice = 0;
+    let weightSum = 0;
+    for (const m of availableModels) {
+      const fc = modelForecasts[m]?.[key];
+      if (!fc || !Number.isFinite(fc.price)) continue;
+      const w = weights?.[m] ?? 1 / availableModels.length;
+      weightedPrice += w * fc.price;
+      weightSum += w;
+    }
+    if (weightSum <= 0) continue;
 
+    const price = weightedPrice / weightSum;
     const expectedPct = ((price / currentPrice) - 1) * 100;
     out[key] = {
       key,

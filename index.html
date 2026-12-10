@@ -226,6 +226,8 @@
             <button type="button" class="legend-item active" data-series="ensemble" aria-pressed="true"><i class="dot ens"></i>Ensemble</button>
             <button type="button" class="legend-item active" data-series="bocpd" aria-pressed="true"><i class="dot bocpd"></i>BOCPD (±1σ/2σ)</button>
             <button type="button" class="legend-item active" data-series="orderFlow" aria-pressed="true"><i class="dot flow"></i>OrderFlow</button>
+            <button type="button" class="legend-item active" data-series="ouGarch" aria-pressed="true"><i class="dot ougarch"></i>OU-GARCH</button>
+            <button type="button" class="legend-item active" data-series="hmm" aria-pressed="true"><i class="dot hmm"></i>RegimeHMM</button>
             <button type="button" class="legend-item active" data-series="ema" aria-pressed="true"><i class="dot ema"></i>EMA+Vol</button>
             <button type="button" class="legend-item active" data-series="ar1" aria-pressed="true"><i class="dot ar1"></i>AR(1)</button>
             <button type="button" class="legend-item active" data-series="shifts" aria-pressed="true"><i class="dot shift"></i>Shifts</button>
@@ -272,9 +274,68 @@
     <section aria-label="Multi-horizon ensemble forecasts">
       <div class="section-heading">
         <h3>Horizon Price Targets</h3>
-        <span class="section-sub">Ensemble projection vs. BOCPD ±1σ uncertainty band</span>
+        <span class="section-sub">Ensemble projection, BOCPD ±1σ band, GARCH 95% VaR &amp; ½-Kelly size · Click any card to inspect horizon</span>
       </div>
       <div id="horizonCards" class="horizon-cards"></div>
+    </section>
+
+    <section aria-label="Quantitative risk, regime, and statistical significance diagnostics">
+      <div class="section-heading">
+        <h3>Quant Risk &amp; Edge Diagnostics</h3>
+        <span class="section-sub">GARCH(1,1) · Ornstein-Uhlenbeck Half-Life · 2-State Gaussian HMM · Half-Kelly &amp; VaR/ES · Deflated Sharpe</span>
+      </div>
+      <div class="quant-strip">
+        <article class="metric-box quant-box">
+          <div class="m-head">
+            <span class="m-label">GARCH(1,1) &amp; OU Half-Life</span>
+            <span id="ouRegimeBadge" class="badge neutral">—</span>
+          </div>
+          <div class="m-val-row">
+            <span id="garchVolVal" class="m-val sm-val">—</span>
+            <span id="ouHalfLifeBadge" class="badge neutral">HL —</span>
+          </div>
+          <div class="m-foot" id="ouFootText">Long-run vol: — · Lag-1 ρ: —</div>
+        </article>
+
+        <article class="metric-box quant-box">
+          <div class="m-head">
+            <span class="m-label">Gaussian HMM Regime</span>
+            <span id="hmmRegimeBadge" class="badge neutral">—</span>
+          </div>
+          <div class="m-val-row">
+            <span id="hmmProbVal" class="m-val sm-val">—</span>
+            <span id="hmmDurationBadge" class="badge neutral">—</span>
+          </div>
+          <div class="hmm-bar-track" aria-hidden="true">
+            <div id="hmmBullBar" class="hmm-bar-bull" style="width: 50%"></div>
+          </div>
+          <div class="m-foot" id="hmmFootText">Causal forward filter P(s_t | r_1..t)</div>
+        </article>
+
+        <article class="metric-box quant-box">
+          <div class="m-head">
+            <span class="m-label">Edge Significance (DSR)</span>
+            <span id="sigVerdictBadge" class="badge neutral">—</span>
+          </div>
+          <div class="m-val-row">
+            <span id="sharpeTStatVal" class="m-val sm-val">—</span>
+            <span id="dsrBadge" class="badge neutral">DSR —</span>
+          </div>
+          <div class="m-foot" id="sigFootText">Tests whether edge beats noise (N=30 trials)</div>
+        </article>
+
+        <article class="metric-box quant-box">
+          <div class="m-head">
+            <span class="m-label">½-Kelly &amp; 95% Tail Risk</span>
+            <span id="kellyHorizonBadge" class="badge neutral">+15m</span>
+          </div>
+          <div class="m-val-row">
+            <span id="kellySizeVal" class="m-val sm-val">—</span>
+            <span id="varBadge" class="badge neutral">VaR —</span>
+          </div>
+          <div class="m-foot" id="riskFootText">95% ES (CVaR): — · Window MaxDD: —</div>
+        </article>
+      </div>
     </section>
 
     <section class="tables-grid">
@@ -298,6 +359,7 @@
                 <th>+60m</th>
                 <th>EOD</th>
                 <th>Asym Loss</th>
+                <th>t-stat</th>
                 <th>Hit Rate</th>
               </tr>
             </thead>

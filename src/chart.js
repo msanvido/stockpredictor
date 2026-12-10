@@ -31,6 +31,8 @@ export class StockForecastChart {
       ensemble: true,
       bocpd: true,
       orderFlow: true,
+      ouGarch: true,
+      hmm: true,
       ema: true,
       ar1: true,
       shifts: true,
@@ -66,6 +68,8 @@ export class StockForecastChart {
       emaForecast,
       ar1Forecast,
       orderFlowForecast,
+      ouGarchForecast,
+      hmmForecast,
       ensembleForecast,
       regimeShiftIndices = [],
       scoredMarkers = [],
@@ -149,6 +153,8 @@ export class StockForecastChart {
         this.visibility.ema ? emaForecast?.[h.key] : null,
         this.visibility.ar1 ? ar1Forecast?.[h.key] : null,
         this.visibility.orderFlow ? orderFlowForecast?.[h.key] : null,
+        this.visibility.ouGarch ? ouGarchForecast?.[h.key] : null,
+        this.visibility.hmm ? hmmForecast?.[h.key] : null,
         this.visibility.ensemble ? ensembleForecast?.[h.key] : null,
       ];
       for (const fc of activeFcs) {
@@ -515,10 +521,12 @@ export class StockForecastChart {
       ctx.restore();
     };
 
-    if (this.visibility.ar1) drawForecastLine(ar1Forecast, '#a855f7', true, 1.5, false);
-    if (this.visibility.ema) drawForecastLine(emaForecast, '#f59e0b', true, 1.8, false);
-    if (this.visibility.orderFlow && orderFlowForecast) drawForecastLine(orderFlowForecast, '#f472b6', true, 1.9, false);
-    if (this.visibility.bocpd) drawForecastLine(bocpdForecast, '#60a5fa', false, 2.2, false);
+    if (this.visibility.ar1) drawForecastLine(ar1Forecast, '#a855f7', true, 1.4, false);
+    if (this.visibility.ema) drawForecastLine(emaForecast, '#f59e0b', true, 1.6, false);
+    if (this.visibility.hmm && hmmForecast) drawForecastLine(hmmForecast, '#fb923c', true, 1.7, false);
+    if (this.visibility.ouGarch && ouGarchForecast) drawForecastLine(ouGarchForecast, '#14b8a6', true, 1.8, false);
+    if (this.visibility.orderFlow && orderFlowForecast) drawForecastLine(orderFlowForecast, '#f472b6', true, 1.8, false);
+    if (this.visibility.bocpd) drawForecastLine(bocpdForecast, '#60a5fa', false, 2.1, false);
     if (this.visibility.ensemble) drawForecastLine(ensembleForecast, '#34d399', false, 2.6, true);
 
     // Current Price Glowing Dot & Right-Axis Price Tag
@@ -910,6 +918,8 @@ export class StockForecastChart {
         const ens = ensembleForecast[nearestH.key];
         const boc = bocpdForecast?.[nearestH.key];
         const flow = orderFlowForecast?.[nearestH.key];
+        const oug = ouGarchForecast?.[nearestH.key];
+        const hmm = hmmForecast?.[nearestH.key];
         const ema = emaForecast?.[nearestH.key];
         const ar1 = ar1Forecast?.[nearestH.key];
 
@@ -923,8 +933,18 @@ export class StockForecastChart {
           ctx.lineWidth = 2;
           ctx.stroke();
 
-          const tipW = 208;
-          const tipH = flow ? 120 : 104;
+          const rows = [
+            ['Ensemble', ens ? `$${ens.price.toFixed(2)}` : '—', '#34d399'],
+            ['BOCPD', boc ? `$${boc.price.toFixed(2)}` : '—', '#60a5fa'],
+            ...(flow ? [['OrderFlow', `$${flow.price.toFixed(2)}`, '#f472b6']] : []),
+            ...(oug ? [['OU-GARCH', `$${oug.price.toFixed(2)}`, '#14b8a6']] : []),
+            ...(hmm ? [['RegimeHMM', `$${hmm.price.toFixed(2)}`, '#fb923c']] : []),
+            ['EMA+Vol', ema ? `$${ema.price.toFixed(2)}` : '—', '#fbbf24'],
+            ['AR(1)', ar1 ? `$${ar1.price.toFixed(2)}` : '—', '#c084fc'],
+          ];
+
+          const tipW = 212;
+          const tipH = 34 + rows.length * 16 + 6;
           const tipX = hx - tipW - 14 < pad.left ? hx + 14 : hx - tipW - 14;
           const tipY = Math.max(priceTop + 4, Math.min(priceBottom - tipH - 4, ey - tipH / 2));
 
@@ -942,13 +962,6 @@ export class StockForecastChart {
           ctx.fillStyle = ens.expectedPct >= 0 ? '#34d399' : '#fb7185';
           ctx.fillText(`${ens.expectedPct >= 0 ? '+' : ''}${ens.expectedPct.toFixed(2)}%`, tipX + tipW - 10, tipY + 17);
 
-          const rows = [
-            ['Ensemble', ens ? `$${ens.price.toFixed(2)}` : '—', '#34d399'],
-            ['BOCPD', boc ? `$${boc.price.toFixed(2)}` : '—', '#60a5fa'],
-            ...(flow ? [['OrderFlow', `$${flow.price.toFixed(2)}`, '#f472b6']] : []),
-            ['EMA+Vol', ema ? `$${ema.price.toFixed(2)}` : '—', '#fbbf24'],
-            ['AR(1)', ar1 ? `$${ar1.price.toFixed(2)}` : '—', '#c084fc'],
-          ];
           rows.forEach(([label, val, col], idx) => {
             const ry = tipY + 36 + idx * 16;
             ctx.textAlign = 'left';

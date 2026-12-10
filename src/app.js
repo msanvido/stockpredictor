@@ -3,10 +3,23 @@ import {
   EMATrendModel,
   AR1MeanReversionModel,
   OrderFlowModel,
+  OUGarchModel,
+  RegimeHMMModel,
   AdaptiveEnsembleWeighter,
   evaluateDirectionalOutcome,
   buildEnsembleForecast,
 } from './models.js';
+import {
+  sharpeRatio,
+  sharpeTStat,
+  sharpePValue,
+  sampleMoments,
+  deflatedSharpeRatio,
+  kellyBetFraction,
+  parametricVar,
+  parametricEs,
+  maxDrawdownFromReturns,
+} from './quantmath.js';
 import { fetchIntradayBars } from './data.js';
 import { StockForecastChart } from './chart.js';
 
@@ -116,6 +129,8 @@ const MODEL_COLORS = {
   Ensemble: 'ens',
   BOCPD: 'bocpd',
   OrderFlow: 'flow',
+  'OU-GARCH': 'ougarch',
+  RegimeHMM: 'hmm',
   'EMA+Vol': 'ema',
   'AR(1)': 'ar1',
 };
@@ -144,6 +159,8 @@ class StockPredictorApp {
     this.ema = new EMATrendModel(6, 20);
     this.ar1 = new AR1MeanReversionModel(60);
     this.orderFlow = new OrderFlowModel();
+    this.ouGarch = new OUGarchModel();
+    this.hmm = new RegimeHMMModel();
     this.weighter = new AdaptiveEnsembleWeighter();
 
     this.predictions = [];
@@ -508,6 +525,8 @@ class StockPredictorApp {
     this.ema = new EMATrendModel(6, 20);
     this.ar1 = new AR1MeanReversionModel(60);
     this.orderFlow = new OrderFlowModel();
+    this.ouGarch = new OUGarchModel();
+    this.hmm = new RegimeHMMModel();
     this.weighter = new AdaptiveEnsembleWeighter();
     this.predictions = [];
     this.regimeShiftIndices = [];
@@ -520,6 +539,7 @@ class StockPredictorApp {
       initRets.push(Math.log(this.visibleBars[i].close / this.visibleBars[i - 1].close));
     }
     this.bocpd.calibratePrior(initRets);
+    this.ouGarch.calibrateVariance(initRets);
     const initVol = Math.sqrt(
       initRets.reduce((a, b) => a + b * b, 0) / Math.max(1, initRets.length)
     );
@@ -538,6 +558,8 @@ class StockPredictorApp {
           orderFlow: flow.pressure,
         });
         this.ar1.update(logRet);
+        this.ouGarch.update(bar.close, logRet);
+        this.hmm.update(logRet);
         latestVolScale = initVol / Math.max(latestState.predStd, 1e-6);
 
         if (latestState.isRegimeShift) {
@@ -548,6 +570,8 @@ class StockPredictorApp {
           this.scorePendingPredictions(i, bar);
           this.recordPredictionsAtBar(i, bar, latestVolScale, latestState.predStd);
         }
+      } else {
+        this.ouGarch.update(bar.close, null);
       }
     }
 
@@ -560,20 +584,25 @@ class StockPredictorApp {
     const eFc = this.ema.forecast(bar.close, specs, volScale, this.volumeAdaptive);
     const aFc = this.ar1.forecast(bar.close, specs);
     const fFc = this.orderFlow.forecast(bar.close, specs, predStd);
+    const ougFc = this.ouGarch.forecast(bar.close, specs);
+    const hmmFc = this.hmm.forecast(bar.close, specs);
     const adaptiveWeights = this.weighter.getWeights(this.volumeAdaptive);
-    const ensFc = buildEnsembleForecast(
-      bar.close,
-      bFc,
-      eFc,
-      aFc,
-      this.volumeAdaptive ? fFc : null,
-      specs,
-      adaptiveWeights
-    );
+
+    const ensInputs = {
+      BOCPD: bFc,
+      ...(this.volumeAdaptive ? { OrderFlow: fFc } : {}),
+      'OU-GARCH': ougFc,
+      RegimeHMM: hmmFc,
+      'EMA+Vol': eFc,
+      'AR(1)': aFc,
+    };
+    const ensFc = buildEnsembleForecast(bar.close, ensInputs, specs, adaptiveWeights);
 
     const modelMap = {
       BOCPD: bFc,
       OrderFlow: fFc,
+      'OU-GARCH': ougFc,
+      RegimeHMM: hmmFc,
       'EMA+Vol': eFc,
       'AR(1)': aFc,
       Ensemble: ensFc,
@@ -688,6 +717,8 @@ class StockPredictorApp {
       orderFlow: flow.pressure,
     });
     this.ar1.update(logRet);
+    this.ouGarch.update(nextBar.close, logRet);
+    this.hmm.update(logRet);
 
     if (state.isRegimeShift) {
       this.regimeShiftIndices.push(i);
@@ -752,13 +783,19 @@ class StockPredictorApp {
     const emaFc = this.ema.forecast(lastBar.close, specs, volScale, this.volumeAdaptive);
     const ar1Fc = this.ar1.forecast(lastBar.close, specs);
     const orderFlowFc = this.orderFlow.forecast(lastBar.close, specs, latestState.predStd);
+    const ouGarchFc = this.ouGarch.forecast(lastBar.close, specs);
+    const hmmFc = this.hmm.forecast(lastBar.close, specs);
     const adaptiveWeights = this.weighter.getWeights(this.volumeAdaptive);
     const ensembleFc = buildEnsembleForecast(
       lastBar.close,
-      bocpdFc,
-      emaFc,
-      ar1Fc,
-      this.volumeAdaptive ? orderFlowFc : null,
+      {
+        BOCPD: bocpdFc,
+        ...(this.volumeAdaptive ? { OrderFlow: orderFlowFc } : {}),
+        'OU-GARCH': ouGarchFc,
+        RegimeHMM: hmmFc,
+        'EMA+Vol': emaFc,
+        'AR(1)': ar1Fc,
+      },
       specs,
       adaptiveWeights
     );
@@ -900,6 +937,8 @@ class StockPredictorApp {
       const ema = emaFc[h.key];
       const ar1 = ar1Fc[h.key];
       const flw = this.volumeAdaptive ? orderFlowFc[h.key] : null;
+      const oug = ouGarchFc[h.key];
+      const hmm = hmmFc[h.key];
       if (!ens || !boc) continue;
 
       const isUp = ens.direction === 'UP';
@@ -910,11 +949,38 @@ class StockPredictorApp {
       const span = Math.max(1e-6, boc.upper1 - boc.lower1);
       const posPct = Math.max(6, Math.min(94, ((ens.price - boc.lower1) / span) * 100));
 
-      // Agreement across base models
-      const dirs = [boc.direction, ema?.direction, ar1?.direction, flw?.direction].filter(Boolean);
+      // Agreement across all active base models
+      const dirs = [
+        boc.direction,
+        flw?.direction,
+        oug?.direction,
+        hmm?.direction,
+        ema?.direction,
+        ar1?.direction,
+      ].filter(Boolean);
       const agreeCount = dirs.filter((d) => d === ens.direction).length;
       const totalBase = dirs.length;
       const agreeLabel = agreeCount === totalBase ? `${totalBase}/${totalBase} Consensus` : `${agreeCount}/${totalBase} Agree`;
+
+      // GARCH 95% VaR & empirical Half-Kelly sizing for this horizon (Level 5 + Level 8)
+      const sigmaK = oug?.sigmaK ?? latestState.predStd * Math.sqrt(h.steps);
+      const var95Pct = parametricVar(sigmaK, 1.0, 0.95) * 100;
+      const horizonResolved = this.predictions.filter((p) => {
+        if (p.model !== 'Ensemble' || p.horizonKey !== h.key || !p.outcome) return false;
+        if (this.sideFilter === 'long') return p.outcome.side === 'LONG';
+        if (this.sideFilter === 'short') return p.outcome.side === 'SHORT';
+        return true;
+      });
+      const hWins = horizonResolved.filter((p) => p.outcome.directionalEdgePct > 0);
+      const hLosses = horizonResolved.filter((p) => p.outcome.directionalEdgePct < 0);
+      let halfKellyPct = 0;
+      if (hWins.length + hLosses.length >= 10) {
+        const pWin = hWins.length / (hWins.length + hLosses.length);
+        const avgW = hWins.length ? hWins.reduce((s, p) => s + p.outcome.directionalEdgePct, 0) / hWins.length : 0;
+        const avgL = hLosses.length ? hLosses.reduce((s, p) => s + Math.abs(p.outcome.directionalEdgePct), 0) / hLosses.length : 0;
+        const bOdds = avgL > 1e-6 ? avgW / avgL : 1.0;
+        halfKellyPct = Math.max(0, Math.min(25, 0.5 * kellyBetFraction(pWin, Math.max(0.1, bOdds)) * 100));
+      }
 
       const card = document.createElement('article');
       const isSelected = h.key === this.errorHorizonKey;
@@ -943,6 +1009,10 @@ class StockPredictorApp {
         <div class="hc-consensus">
           <span>Model consensus</span>
           <span class="${agreeCount === totalBase ? (isUp ? 'text-up' : 'text-down') : ''}">${agreeLabel}</span>
+        </div>
+        <div class="hc-risk">
+          <span>½-Kelly ${halfKellyPct.toFixed(1)}%</span>
+          <span>95% VaR -${var95Pct.toFixed(2)}%</span>
         </div>
       `;
       card.addEventListener('click', () => this.selectErrorHorizon(h.key));
@@ -1017,6 +1087,9 @@ class StockPredictorApp {
     // Update Asymmetric & Long/Short Error Summary strip
     this.renderErrorSummary(allHorizonErrors, filteredErrors, startIdx);
 
+    // Update Quant Risk, Regime & Statistical Significance Diagnostics (Levels 2, 5, 8, 10)
+    this.renderQuantDiagnostics(ouGarchFc, filteredErrors, startIdx);
+
     // Accuracy Scorecard & Live Ledger
     this.renderScorecard(adaptiveWeights);
     this.renderLedger();
@@ -1028,6 +1101,8 @@ class StockPredictorApp {
       emaForecast: emaFc,
       ar1Forecast: ar1Fc,
       orderFlowForecast: orderFlowFc,
+      ouGarchForecast: ouGarchFc,
+      hmmForecast: hmmFc,
       ensembleForecast: ensembleFc,
       regimeShiftIndices: this.regimeShiftIndices,
       scoredMarkers: horizonScoredMarkers,
@@ -1038,6 +1113,125 @@ class StockPredictorApp {
       sideFilter: this.sideFilter,
       visibleHistory,
     });
+  }
+
+  renderQuantDiagnostics(ouGarchFc, filteredErrors, startIdx) {
+    // 1. Level 5: GARCH(1,1) Vol & Ornstein-Uhlenbeck Half-Life
+    const ouTel = this.ouGarch.getTelemetry();
+    document.getElementById('garchVolVal').textContent = `${ouTel.annGarchVol.toFixed(1)}% ann.`;
+    const ouBadge = document.getElementById('ouRegimeBadge');
+    const hlBadge = document.getElementById('ouHalfLifeBadge');
+
+    if (ouTel.isMeanReverting) {
+      ouBadge.textContent = 'Mean-Rev';
+      ouBadge.className = 'badge info';
+      const hlStr = ouTel.halfLifeMin >= 60
+        ? `${(ouTel.halfLifeMin / 60).toFixed(1)}h`
+        : `${Math.round(ouTel.halfLifeMin)}m`;
+      hlBadge.textContent = `HL ${hlStr}`;
+      hlBadge.className = 'badge info';
+    } else {
+      ouBadge.textContent = ouTel.rho1 > 0.05 ? 'Trending' : 'Random Walk';
+      ouBadge.className = ouTel.rho1 > 0.05 ? 'badge up' : 'badge neutral';
+      hlBadge.textContent = 'HL ∞';
+      hlBadge.className = 'badge neutral';
+    }
+    const eqStr = ouTel.isMeanReverting && ouTel.equilibriumPrice > 0
+      ? ` · Eq $${ouTel.equilibriumPrice.toFixed(2)}`
+      : '';
+    document.getElementById('ouFootText').textContent =
+      `Long-run ${ouTel.annLongRunVol.toFixed(1)}% · Lag-1 ρ ${ouTel.rho1 >= 0 ? '+' : ''}${ouTel.rho1.toFixed(2)}${eqStr}`;
+
+    // 2. Level 10: 2-State Causal Gaussian HMM
+    const hmmTel = this.hmm.getTelemetry();
+    const bullPct = hmmTel.bullProb * 100;
+    const bearPct = hmmTel.bearProb * 100;
+    const isBull = hmmTel.regime === 'Bull';
+    document.getElementById('hmmProbVal').textContent = isBull
+      ? `Bull ${bullPct.toFixed(0)}%`
+      : `Bear ${bearPct.toFixed(0)}%`;
+    const hmmBadge = document.getElementById('hmmRegimeBadge');
+    hmmBadge.textContent = isBull ? 'Bull State' : 'Bear State';
+    hmmBadge.className = `badge ${isBull ? 'up' : 'down'}`;
+    document.getElementById('hmmDurationBadge').textContent = `~${hmmTel.expectedDurationBars.toFixed(0)}b dur.`;
+    document.getElementById('hmmBullBar').style.width = `${bullPct.toFixed(1)}%`;
+    document.getElementById('hmmFootText').textContent =
+      `P(Bull) ${bullPct.toFixed(1)}% · P(Bear) ${bearPct.toFixed(1)}% · Causal filter`;
+
+    // 3. Levels 2 & 10: Sharpe t-stat, p-value & Deflated Sharpe Ratio (DSR across N=30 trials)
+    const dirRets = filteredErrors.map((e) => e.directionalEdgePct / 100);
+    const nObs = dirRets.length;
+    const tValEl = document.getElementById('sharpeTStatVal');
+    const dsrEl = document.getElementById('dsrBadge');
+    const sigBadge = document.getElementById('sigVerdictBadge');
+    const sigFoot = document.getElementById('sigFootText');
+
+    if (nObs >= 10) {
+      const sr = sharpeRatio(dirRets, 0);
+      const tStat = sharpeTStat(sr, nObs);
+      const pVal = sharpePValue(sr, nObs, true);
+      const { skew, kurtosis } = sampleMoments(dirRets);
+      // Estimate cross-model Sharpe dispersion (6 models x 5 horizons = 30 trials)
+      const srStd = Math.max(0.04, 1 / Math.sqrt(Math.max(10, nObs)));
+      const dsr = deflatedSharpeRatio(sr, 30, srStd, nObs, skew, kurtosis);
+
+      tValEl.textContent = `t = ${tStat >= 0 ? '+' : ''}${tStat.toFixed(2)}`;
+      dsrEl.textContent = `DSR ${(dsr * 100).toFixed(0)}%`;
+
+      if (tStat >= 2.0 && dsr >= 0.75) {
+        sigBadge.textContent = 'Significant';
+        sigBadge.className = 'badge up';
+        dsrEl.className = 'badge up';
+      } else if (tStat >= 1.0 && dsr >= 0.45) {
+        sigBadge.textContent = 'Marginal';
+        sigBadge.className = 'badge warn';
+        dsrEl.className = 'badge warn';
+      } else {
+        sigBadge.textContent = 'Noise Risk';
+        sigBadge.className = 'badge down';
+        dsrEl.className = 'badge neutral';
+      }
+      sigFoot.textContent = `p = ${pVal < 0.001 ? '<0.001' : pVal.toFixed(3)} · SR ${sr.toFixed(2)} (n=${nObs}, 30 trials)`;
+    } else {
+      tValEl.textContent = '—';
+      dsrEl.textContent = 'DSR —';
+      dsrEl.className = 'badge neutral';
+      sigBadge.textContent = 'Low N';
+      sigBadge.className = 'badge neutral';
+      sigFoot.textContent = 'Need ≥10 scored calls for t-stat & DSR';
+    }
+
+    // 4. Level 8: Empirical Half-Kelly Sizing, GARCH 95% VaR/ES & Max Drawdown
+    const hLabel = HORIZON_LABELS[this.errorHorizonKey] || this.errorHorizonKey;
+    document.getElementById('kellyHorizonBadge').textContent = hLabel;
+
+    const wins = filteredErrors.filter((e) => e.directionalEdgePct > 0);
+    const losses = filteredErrors.filter((e) => e.directionalEdgePct < 0);
+    let halfKellyPct = 0;
+    if (wins.length + losses.length >= 10) {
+      const pWin = wins.length / (wins.length + losses.length);
+      const avgWin = wins.length ? wins.reduce((s, e) => s + e.directionalEdgePct, 0) / wins.length : 0;
+      const avgLoss = losses.length ? losses.reduce((s, e) => s + Math.abs(e.directionalEdgePct), 0) / losses.length : 0;
+      const payoffRatio = avgLoss > 1e-6 ? avgWin / avgLoss : 1.0;
+      const rawKelly = kellyBetFraction(pWin, Math.max(0.1, payoffRatio));
+      halfKellyPct = Math.max(0, Math.min(25, 0.5 * rawKelly * 100));
+    }
+
+    const sigmaK = ouGarchFc?.[this.errorHorizonKey]?.sigmaK ?? this.ouGarch.getTelemetry().garchStd;
+    const var95 = parametricVar(sigmaK, 1.0, 0.95) * 100;
+    const es95 = parametricEs(sigmaK, 1.0, 0.95) * 100;
+    const visibleRets = filteredErrors
+      .filter((e) => e.barIdx >= startIdx)
+      .map((e) => e.directionalEdgePct / 100);
+    const mddPct = maxDrawdownFromReturns(visibleRets) * 100;
+
+    document.getElementById('kellySizeVal').textContent =
+      halfKellyPct > 0.05 ? `${halfKellyPct.toFixed(1)}% size` : '0.0% (No Edge)';
+    const varBadge = document.getElementById('varBadge');
+    varBadge.textContent = `VaR -${var95.toFixed(2)}%`;
+    varBadge.className = `badge ${var95 > 1.2 ? 'down' : 'warn'}`;
+    document.getElementById('riskFootText').textContent =
+      `95% ES -${es95.toFixed(2)}% · Window MaxDD -${mddPct.toFixed(2)}%`;
   }
 
   computeSideStats(entries) {
@@ -1100,12 +1294,13 @@ class StockPredictorApp {
   renderScorecard(adaptiveWeights = {}) {
     const tbody = document.getElementById('scorecardBody');
     tbody.innerHTML = '';
-    const models = ['Ensemble', 'BOCPD', 'OrderFlow', 'EMA+Vol', 'AR(1)'];
+    const models = ['Ensemble', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'EMA+Vol', 'AR(1)'];
 
     const stats = models.map((m) => {
       let totalCorrect = 0;
       let totalScored = 0;
       let asymLossSum = 0;
+      const dirRets = [];
       const byHorizon = {};
       for (const hKey of HORIZON_KEYS) {
         const subset = this.predictions.filter((p) => {
@@ -1118,17 +1313,21 @@ class StockPredictorApp {
         const corr = subset.filter((p) => p.correct === true).length;
         for (const p of subset) {
           asymLossSum += p.outcome.asymLossPct;
+          dirRets.push(p.outcome.directionalEdgePct / 100);
         }
         totalCorrect += corr;
         totalScored += subset.length;
         byHorizon[hKey] = { corr, total: subset.length };
       }
+      const sr = dirRets.length >= 5 ? sharpeRatio(dirRets, 0) : 0;
+      const tStat = dirRets.length >= 5 ? sharpeTStat(sr, dirRets.length) : null;
       return {
         model: m,
         byHorizon,
         totalCorrect,
         totalScored,
         asymLossPct: totalScored > 0 ? asymLossSum / totalScored : null,
+        tStat,
         overallRate: totalScored > 0 ? totalCorrect / totalScored : -1,
       };
     });
@@ -1194,6 +1393,13 @@ class StockPredictorApp {
 
       if (s.asymLossPct !== null) {
         cells += `<td>${s.asymLossPct.toFixed(2)}%</td>`;
+      } else {
+        cells += `<td><span class="muted">—</span></td>`;
+      }
+
+      if (s.tStat !== null) {
+        const tCls = s.tStat >= 2.0 ? 'text-up' : s.tStat <= -2.0 ? 'text-down' : 'muted';
+        cells += `<td class="${tCls}">${s.tStat >= 0 ? '+' : ''}${s.tStat.toFixed(2)}</td>`;
       } else {
         cells += `<td><span class="muted">—</span></td>`;
       }

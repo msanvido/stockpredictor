@@ -7,9 +7,10 @@ Interactive intraday forecasting dashboard running **Volume-Adaptive Bayesian On
 ## Features
 
 - **Volume-Adaptive BOCPD (`src/bocpd.js`):** Adams & MacKay (2007) Normal-Inverse-Gamma conjugate engine extended with volume-adaptive hazard rate $h_t$, volume-weighted Bayesian evidence updates, and order-flow tilted changepoint reset priors.
-- **Order-Flow & Multi-Model Ensemble (`src/models.js`):** Causal Close Location Value (CLV), Relative Volume, 12-bar Chaikin Money Flow (CMF), and 78-bar Rolling VWAP, combined via an **Online Adaptive Hedge Weighter** driven by Asymmetric Directional Loss (lightly penalizing favorable overshoots, heavily penalizing wrong-way calls).
+- **Multi-Model Ensemble & Quant Math (`src/models.js`, `src/quantmath.js`):** Blends **BOCPD**, **OrderFlow (CLV + CMF + VWAP)**, **OU-GARCH (Level 5 Ornstein-Uhlenbeck Half-Life + GARCH(1,1))**, **RegimeHMM (Level 10 2-State Causal Gaussian HMM)**, **EMA+Vol**, and **AR(1)** via an **Online Adaptive Hedge Weighter** driven by Asymmetric Directional Loss.
+- **Risk Sizing & Statistical Significance:** Incorporates tested formulas adapted from [`51bodila/quant-trading-math`](https://github.com/51bodila/quant-trading-math)—**Half-Kelly sizing**, **95% Parametric VaR & Expected Shortfall (ES/CVaR)**, **Max Drawdown**, **Sharpe t-stat / p-value**, and **Deflated Sharpe Ratio (DSR)** across `N=30` model×horizon trials.
 - **Side-Aware Historical Error Chart (`src/chart.js`):** High-DPI two-pane Canvas chart overlaying historical actual vs. past predicted values, ±1σ/±2σ BOCPD uncertainty cones, `SHIFT` regime markers, and a synchronized Directional Edge ($d \times r$) sub-chart with `Both / Long / Short` filtering.
-- **Real-Time & Replay Modes (`src/app.js`, `src/data.js`, `server.py`):** Works statically on GitHub Pages (using public/custom CORS proxy + offline fallback) or locally with `server.py` for direct same-origin live Yahoo Finance 5-minute data including extended hours.
+- **Real-Time & Replay Modes (`src/app.js`, `src/data.js`, `server.py`):** Works statically on GitHub Pages (with parallel proxy racing + offline fallback) or locally with `server.py` for direct same-origin live Yahoo Finance 5-minute data including extended hours.
 
 ## Running Locally (Recommended for Live Yahoo Finance Data)
 
