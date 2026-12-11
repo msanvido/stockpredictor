@@ -274,7 +274,7 @@
     <section aria-label="Multi-horizon ensemble forecasts">
       <div class="section-heading">
         <h3>Horizon Price Targets</h3>
-        <span class="section-sub">Ensemble projection, BOCPD ±1σ band, GARCH 95% VaR &amp; ½-Kelly size · Click any card to inspect horizon</span>
+        <span class="section-sub">Ensemble projection, BOCPD ±1σ band, and GARCH 95% VaR / ES · Click any card to inspect horizon</span>
       </div>
       <div id="horizonCards" class="horizon-cards"></div>
     </section>
@@ -326,14 +326,14 @@
 
         <article class="metric-box quant-box">
           <div class="m-head">
-            <span class="m-label">½-Kelly &amp; 95% Tail Risk</span>
+            <span class="m-label">½-Kelly (High-Conviction)</span>
             <span id="kellyHorizonBadge" class="badge neutral">+15m</span>
           </div>
           <div class="m-val-row">
             <span id="kellySizeVal" class="m-val sm-val">—</span>
-            <span id="varBadge" class="badge neutral">VaR —</span>
+            <span id="kellyOddsBadge" class="badge neutral">p — · b —</span>
           </div>
-          <div class="m-foot" id="riskFootText">95% ES (CVaR): — · Window MaxDD: —</div>
+          <div class="m-foot" id="riskFootText">95% VaR: — · ES: — · MaxDD: —</div>
         </article>
       </div>
     </section>

@@ -608,10 +608,19 @@ class StockPredictorApp {
       Ensemble: ensFc,
     };
 
+    const baseModels = Object.keys(ensInputs);
+
     for (const [modelName, fc] of Object.entries(modelMap)) {
       for (const h of specs) {
         const item = fc[h.key];
         if (!item) continue;
+        let agreeCount = null;
+        let totalBase = null;
+        if (modelName === 'Ensemble') {
+          const dirs = baseModels.map((m) => ensInputs[m]?.[h.key]?.direction).filter(Boolean);
+          totalBase = dirs.length;
+          agreeCount = dirs.filter((d) => d === item.direction).length;
+        }
         this.predictions.push({
           id: `${barIdx}-${modelName}-${h.key}`,
           originIdx: barIdx,
@@ -628,6 +637,8 @@ class StockPredictorApp {
           model: modelName,
           predPrice: item.price,
           predDir: item.direction,
+          agreeCount,
+          totalBase,
           actualPrice: null,
           correct: null,
           outcome: null,
@@ -962,25 +973,10 @@ class StockPredictorApp {
       const totalBase = dirs.length;
       const agreeLabel = agreeCount === totalBase ? `${totalBase}/${totalBase} Consensus` : `${agreeCount}/${totalBase} Agree`;
 
-      // GARCH 95% VaR & empirical Half-Kelly sizing for this horizon (Level 5 + Level 8)
+      // GARCH 95% VaR & Expected Shortfall (CVaR) for this horizon (Level 5 + Level 8)
       const sigmaK = oug?.sigmaK ?? latestState.predStd * Math.sqrt(h.steps);
       const var95Pct = parametricVar(sigmaK, 1.0, 0.95) * 100;
-      const horizonResolved = this.predictions.filter((p) => {
-        if (p.model !== 'Ensemble' || p.horizonKey !== h.key || !p.outcome) return false;
-        if (this.sideFilter === 'long') return p.outcome.side === 'LONG';
-        if (this.sideFilter === 'short') return p.outcome.side === 'SHORT';
-        return true;
-      });
-      const hWins = horizonResolved.filter((p) => p.outcome.directionalEdgePct > 0);
-      const hLosses = horizonResolved.filter((p) => p.outcome.directionalEdgePct < 0);
-      let halfKellyPct = 0;
-      if (hWins.length + hLosses.length >= 10) {
-        const pWin = hWins.length / (hWins.length + hLosses.length);
-        const avgW = hWins.length ? hWins.reduce((s, p) => s + p.outcome.directionalEdgePct, 0) / hWins.length : 0;
-        const avgL = hLosses.length ? hLosses.reduce((s, p) => s + Math.abs(p.outcome.directionalEdgePct), 0) / hLosses.length : 0;
-        const bOdds = avgL > 1e-6 ? avgW / avgL : 1.0;
-        halfKellyPct = Math.max(0, Math.min(25, 0.5 * kellyBetFraction(pWin, Math.max(0.1, bOdds)) * 100));
-      }
+      const es95Pct = parametricEs(sigmaK, 1.0, 0.95) * 100;
 
       const card = document.createElement('article');
       const isSelected = h.key === this.errorHorizonKey;
@@ -1011,8 +1007,8 @@ class StockPredictorApp {
           <span class="${agreeCount === totalBase ? (isUp ? 'text-up' : 'text-down') : ''}">${agreeLabel}</span>
         </div>
         <div class="hc-risk">
-          <span>½-Kelly ${halfKellyPct.toFixed(1)}%</span>
           <span>95% VaR -${var95Pct.toFixed(2)}%</span>
+          <span>ES -${es95Pct.toFixed(2)}%</span>
         </div>
       `;
       card.addEventListener('click', () => this.selectErrorHorizon(h.key));
@@ -1051,6 +1047,8 @@ class StockPredictorApp {
           asymLossPct: o.asymLossPct,
           outcomeType: o.outcomeType,
           correct: o.correct,
+          agreeCount: p.agreeCount,
+          totalBase: p.totalBase,
         };
         allHorizonErrors.push(entry);
 
@@ -1201,18 +1199,28 @@ class StockPredictorApp {
       sigFoot.textContent = 'Need ≥10 scored calls for t-stat & DSR';
     }
 
-    // 4. Level 8: Empirical Half-Kelly Sizing, GARCH 95% VaR/ES & Max Drawdown
+    // 4. Level 8: High-Conviction Empirical Half-Kelly (showing p & b), GARCH 95% VaR/ES & MaxDD
     const hLabel = HORIZON_LABELS[this.errorHorizonKey] || this.errorHorizonKey;
-    document.getElementById('kellyHorizonBadge').textContent = hLabel;
+    const minAgree = this.volumeAdaptive ? 5 : 4;
+    const totalModels = this.volumeAdaptive ? 6 : 5;
+    const highConv = filteredErrors.filter(
+      (e) => typeof e.agreeCount === 'number' && e.agreeCount >= minAgree && e.outcomeType !== 'flat'
+    );
+    const nonFlatAll = filteredErrors.filter((e) => e.outcomeType !== 'flat');
+    const useHighConv = highConv.length >= 6;
+    const kellySample = useHighConv ? highConv : nonFlatAll;
 
-    const wins = filteredErrors.filter((e) => e.directionalEdgePct > 0);
-    const losses = filteredErrors.filter((e) => e.directionalEdgePct < 0);
+    const wins = kellySample.filter((e) => e.directionalEdgePct > 0);
+    const losses = kellySample.filter((e) => e.directionalEdgePct < 0);
     let halfKellyPct = 0;
-    if (wins.length + losses.length >= 10) {
-      const pWin = wins.length / (wins.length + losses.length);
+    let pWin = null;
+    let payoffRatio = null;
+
+    if (wins.length + losses.length >= 6) {
+      pWin = wins.length / (wins.length + losses.length);
       const avgWin = wins.length ? wins.reduce((s, e) => s + e.directionalEdgePct, 0) / wins.length : 0;
       const avgLoss = losses.length ? losses.reduce((s, e) => s + Math.abs(e.directionalEdgePct), 0) / losses.length : 0;
-      const payoffRatio = avgLoss > 1e-6 ? avgWin / avgLoss : 1.0;
+      payoffRatio = avgLoss > 1e-6 ? avgWin / avgLoss : wins.length > 0 ? 2.0 : 0;
       const rawKelly = kellyBetFraction(pWin, Math.max(0.1, payoffRatio));
       halfKellyPct = Math.max(0, Math.min(25, 0.5 * rawKelly * 100));
     }
@@ -1225,13 +1233,22 @@ class StockPredictorApp {
       .map((e) => e.directionalEdgePct / 100);
     const mddPct = maxDrawdownFromReturns(visibleRets) * 100;
 
-    document.getElementById('kellySizeVal').textContent =
-      halfKellyPct > 0.05 ? `${halfKellyPct.toFixed(1)}% size` : '0.0% (No Edge)';
-    const varBadge = document.getElementById('varBadge');
-    varBadge.textContent = `VaR -${var95.toFixed(2)}%`;
-    varBadge.className = `badge ${var95 > 1.2 ? 'down' : 'warn'}`;
+    const kellyScopeTag = useHighConv ? `≥${minAgree}/${totalModels} (n=${kellySample.length})` : `All (n=${kellySample.length})`;
+    document.getElementById('kellyHorizonBadge').textContent = `${hLabel} · ${kellyScopeTag}`;
+
+    const kellyEl = document.getElementById('kellySizeVal');
+    kellyEl.textContent = halfKellyPct > 0.05 ? `${halfKellyPct.toFixed(1)}% size` : '0.0% (No Edge)';
+
+    const oddsBadge = document.getElementById('kellyOddsBadge');
+    if (pWin !== null && payoffRatio !== null) {
+      oddsBadge.textContent = `p=${Math.round(pWin * 100)}% · b=${payoffRatio.toFixed(2)}`;
+      oddsBadge.className = `badge ${halfKellyPct > 0.05 ? 'up' : 'neutral'}`;
+    } else {
+      oddsBadge.textContent = 'p — · b —';
+      oddsBadge.className = 'badge neutral';
+    }
     document.getElementById('riskFootText').textContent =
-      `95% ES -${es95.toFixed(2)}% · Window MaxDD -${mddPct.toFixed(2)}%`;
+      `95% VaR -${var95.toFixed(2)}% · ES -${es95.toFixed(2)}% · MaxDD -${mddPct.toFixed(2)}%`;
   }
 
   computeSideStats(entries) {
