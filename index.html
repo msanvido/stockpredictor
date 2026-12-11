@@ -197,6 +197,33 @@
       </article>
     </section>
 
+    <section class="prediction-brief" aria-label="Active prediction call and past window winner">
+      <article class="brief-card call-card">
+        <div class="m-head">
+          <span class="m-label">What Is Being Predicted</span>
+          <span id="activeCallTargetBadge" class="badge info">+15m Close</span>
+        </div>
+        <div class="brief-main-row">
+          <span id="activeCallHeadline" class="brief-val">—</span>
+          <span id="activeCallDirBadge" class="badge neutral">—</span>
+        </div>
+        <p id="activeCallExplain" class="brief-desc">Waiting for market bars to generate multi-horizon forecasts…</p>
+      </article>
+
+      <article class="brief-card winner-card">
+        <div class="m-head">
+          <span class="m-label">Past-Window Winner <span class="muted">(Lowest Asym. Loss)</span></span>
+          <span id="winnerWindowBadge" class="badge up">Last 78 bars</span>
+        </div>
+        <div class="brief-main-row">
+          <span id="windowWinnerName" class="brief-val">—</span>
+          <span id="windowWinnerCallBadge" class="badge neutral">Calls —</span>
+        </div>
+        <div id="windowWinnerStats" class="brief-desc">Evaluating model performance over the recent window…</div>
+        <div id="winnerTimeline" class="winner-timeline" aria-label="Preferred predictor changes over time"></div>
+      </article>
+    </section>
+
     <section class="chart-panel">
       <div class="chart-header">
         <div class="chart-title-wrap">

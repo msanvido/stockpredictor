@@ -1082,6 +1082,23 @@ class StockPredictorApp {
       }
     }
 
+    // Update Active Prediction Call & Dynamic Past-Window Winner Brief
+    const windowWinnerModel = this.renderPredictionBrief({
+      lastBar,
+      specs,
+      startIdx,
+      visibleHistory,
+      allForecasts: {
+        Ensemble: ensembleFc,
+        BOCPD: bocpdFc,
+        OrderFlow: orderFlowFc,
+        'OU-GARCH': ouGarchFc,
+        RegimeHMM: hmmFc,
+        'EMA+Vol': emaFc,
+        'AR(1)': ar1Fc,
+      },
+    });
+
     // Update Asymmetric & Long/Short Error Summary strip
     this.renderErrorSummary(allHorizonErrors, filteredErrors, startIdx);
 
@@ -1089,7 +1106,7 @@ class StockPredictorApp {
     this.renderQuantDiagnostics(ouGarchFc, filteredErrors, startIdx);
 
     // Accuracy Scorecard & Live Ledger
-    this.renderScorecard(adaptiveWeights);
+    this.renderScorecard(adaptiveWeights, windowWinnerModel);
     this.renderLedger();
 
     // Chart
@@ -1111,6 +1128,130 @@ class StockPredictorApp {
       sideFilter: this.sideFilter,
       visibleHistory,
     });
+  }
+
+  renderPredictionBrief({ lastBar, specs, startIdx, visibleHistory, allForecasts }) {
+    const hKey = this.errorHorizonKey;
+    const hSpec = specs.find((s) => s.key === hKey) || specs[1];
+    const hLabel = hSpec?.label || HORIZON_LABELS[hKey] || hKey;
+    const ensFc = allForecasts.Ensemble?.[hKey];
+    const bocFc = allForecasts.BOCPD?.[hKey];
+
+    // 1. Left Card: What is being predicted right now
+    const targetBadge = document.getElementById('activeCallTargetBadge');
+    const callHeadline = document.getElementById('activeCallHeadline');
+    const callDirBadge = document.getElementById('activeCallDirBadge');
+    const callExplain = document.getElementById('activeCallExplain');
+
+    if (hSpec && ensFc) {
+      const targetTimeStr = new Date(hSpec.targetTime).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      const isUp = ensFc.direction === 'UP';
+      const sideLabel = isUp ? 'LONG ▲' : 'SHORT ▼';
+      const pctStr = `${ensFc.expectedPct >= 0 ? '+' : ''}${ensFc.expectedPct.toFixed(2)}%`;
+
+      targetBadge.textContent = `${this.activeTicker} ${hLabel} · Target ${targetTimeStr}`;
+      callHeadline.textContent = `$${ensFc.price.toFixed(2)} (${pctStr})`;
+      callDirBadge.textContent = sideLabel;
+      callDirBadge.className = `badge ${isUp ? 'up' : 'down'}`;
+
+      const conePart = bocFc
+        ? ` · BOCPD ±1σ band: $${bocFc.lower1.toFixed(2)}–$${bocFc.upper1.toFixed(2)}`
+        : '';
+      const modeHint = hKey === 'eod' ? `4:00 PM ET closing price (${hSpec.subLabel})` : `5-min close at ${targetTimeStr} (${hLabel})`;
+      callExplain.innerHTML =
+        `Predicting <strong>${this.activeTicker}</strong> ${modeHint} vs. current <strong>$${lastBar.close.toFixed(2)}</strong> via the Adaptive Ensemble${conePart}.`;
+    }
+
+    // 2. Right Card: Dynamic Past-Window Winner + 3-block Winner History Timeline
+    const candidateModels = this.volumeAdaptive
+      ? ['Ensemble', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'EMA+Vol', 'AR(1)']
+      : ['Ensemble', 'BOCPD', 'OU-GARCH', 'RegimeHMM', 'EMA+Vol', 'AR(1)'];
+
+    const evaluateWindow = (minBarIdx, maxBarIdx) => {
+      const ranked = [];
+      for (const m of candidateModels) {
+        const rows = this.predictions.filter((p) => {
+          if (p.model !== m || p.horizonKey !== hKey || !p.outcome || p.correct === null) return false;
+          if (this.sideFilter === 'long' && p.outcome.side !== 'LONG') return false;
+          if (this.sideFilter === 'short' && p.outcome.side !== 'SHORT') return false;
+          const idx = hKey === 'eod' ? p.originIdx : (p.resolvedIdx ?? p.targetIdx);
+          return idx >= minBarIdx && idx <= maxBarIdx;
+        });
+        if (rows.length < 3) continue;
+        const n = rows.length;
+        const avgAsym = rows.reduce((s, p) => s + p.outcome.asymLossPct, 0) / n;
+        const avgEdge = rows.reduce((s, p) => s + p.outcome.directionalEdgePct, 0) / n;
+        const hitRate = (rows.filter((p) => p.correct === true).length / n) * 100;
+        ranked.push({ model: m, n, avgAsym, avgEdge, hitRate });
+      }
+      // Rank by lowest Asymmetric Directional Loss (tie-break by highest Directional Edge)
+      ranked.sort((a, b) => a.avgAsym - b.avgAsym || b.avgEdge - a.avgEdge);
+      return ranked[0] || null;
+    };
+
+    const endIdx = this.visibleBars.length - 1;
+    const winBadge = document.getElementById('winnerWindowBadge');
+    const winName = document.getElementById('windowWinnerName');
+    const winCallBadge = document.getElementById('windowWinnerCallBadge');
+    const winStats = document.getElementById('windowWinnerStats');
+    const timelineEl = document.getElementById('winnerTimeline');
+
+    winBadge.textContent = `${hLabel} · Last ${visibleHistory} bars`;
+    const winner = evaluateWindow(startIdx, endIdx);
+
+    if (winner) {
+      const dotCls = MODEL_COLORS[winner.model] || 'price';
+      winName.innerHTML = `<i class="dot ${dotCls}"></i>★ ${winner.model}`;
+
+      const wFc = allForecasts[winner.model]?.[hKey];
+      if (wFc) {
+        const wUp = wFc.direction === 'UP';
+        winCallBadge.textContent = `Calls ${wUp ? 'LONG ▲' : 'SHORT ▼'} $${wFc.price.toFixed(2)}`;
+        winCallBadge.className = `badge ${wUp ? 'up' : 'down'}`;
+      } else {
+        winCallBadge.textContent = '—';
+        winCallBadge.className = 'badge neutral';
+      }
+
+      const edgeCls = winner.avgEdge >= 0 ? 'text-up' : 'text-down';
+      const hitCls = winner.hitRate >= 50 ? 'text-up' : 'text-down';
+      winStats.innerHTML =
+        `Hit <strong class="${hitCls}">${winner.hitRate.toFixed(1)}%</strong> · Avg Edge <strong class="${edgeCls}">${winner.avgEdge >= 0 ? '+' : ''}${winner.avgEdge.toFixed(2)}%</strong> · Asym Loss <strong>${winner.avgAsym.toFixed(2)}%</strong> <span class="muted">(${winner.n} calls)</span>`;
+    } else {
+      winName.textContent = 'Awaiting window data';
+      winCallBadge.textContent = '—';
+      winCallBadge.className = 'badge neutral';
+      winStats.textContent = 'Not enough resolved calls in the visible window for this filter.';
+    }
+
+    // Compute 3 chronological sub-window winners across scored history to show regime shifts
+    const scoredStart = Math.max(40, endIdx - 210);
+    const totalSpan = Math.max(1, endIdx - scoredStart);
+    const stepSpan = Math.floor(totalSpan / 3);
+    const slices = [
+      { label: 'Earlier', from: scoredStart, to: scoredStart + stepSpan },
+      { label: 'Mid', from: scoredStart + stepSpan + 1, to: scoredStart + stepSpan * 2 },
+      { label: 'Recent', from: scoredStart + stepSpan * 2 + 1, to: endIdx, current: true },
+    ];
+
+    const chips = [];
+    for (const sl of slices) {
+      const w = evaluateWindow(sl.from, sl.to);
+      if (w) {
+        const dCls = MODEL_COLORS[w.model] || 'price';
+        chips.push(
+          `<span class="wt-chip${sl.current ? ' current' : ''}" title="${sl.label} winner: ${w.model} (Hit ${w.hitRate.toFixed(0)}%, Asym ${w.avgAsym.toFixed(2)}%)"><span class="muted">${sl.label}:</span> <i class="dot ${dCls}"></i>${w.model}</span>`
+        );
+      }
+    }
+    timelineEl.innerHTML = chips.length
+      ? `<span>Leader shifts:</span> ${chips.join('<span class="wt-arrow">→</span>')}`
+      : '<span>Leader shifts: accumulating history…</span>';
+
+    return winner?.model || null;
   }
 
   renderQuantDiagnostics(ouGarchFc, filteredErrors, startIdx) {
@@ -1308,7 +1449,7 @@ class StockPredictorApp {
     shortEl.innerHTML = fmtSide(shortStats);
   }
 
-  renderScorecard(adaptiveWeights = {}) {
+  renderScorecard(adaptiveWeights = {}, windowWinnerModel = null) {
     const tbody = document.getElementById('scorecardBody');
     tbody.innerHTML = '';
     const models = ['Ensemble', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'EMA+Vol', 'AR(1)'];
@@ -1383,8 +1524,12 @@ class StockPredictorApp {
             : '<span class="muted">OFF</span>';
       }
 
+      const winTag = s.model === windowWinnerModel
+        ? '<span class="badge winner-tag" title="Best model in the current past window">★ WIN</span>'
+        : '';
+
       let cells = `
-        <td><span class="model-cell"><i class="dot ${dotCls}"></i>${s.model}</span></td>
+        <td><span class="model-cell"><i class="dot ${dotCls}"></i>${s.model}${winTag}</span></td>
         <td>${weightHtml}</td>
       `;
 

@@ -922,6 +922,107 @@
     border: 1px solid rgba(148, 163, 184, 0.20);
   }
 
+  /* Active Prediction & Past-Window Winner Brief */
+  .prediction-brief {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 14px;
+  }
+
+  .brief-card {
+    background: linear-gradient(180deg var(--in-oklab), rgba(22, 33, 54, 0.94), rgba(14, 21, 36, 0.96));
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-card);
+    corner-shape: squircle;
+    padding-block: 14px;
+    padding-inline: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .brief-card.call-card {
+    background:
+      radial-gradient(circle at 0% 0%, rgba(34, 211, 238, 0.11), transparent 55%),
+      linear-gradient(180deg var(--in-oklab), rgba(22, 33, 54, 0.94), rgba(14, 21, 36, 0.96));
+  }
+
+  .brief-card.winner-card {
+    background:
+      radial-gradient(circle at 100% 0%, rgba(16, 185, 129, 0.12), transparent 55%),
+      linear-gradient(180deg var(--in-oklab), rgba(22, 33, 54, 0.94), rgba(14, 21, 36, 0.96));
+  }
+
+  .brief-main-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .brief-val {
+    font-family: var(--font-mono);
+    font-size: clamp(1.08rem, 0.98rem + 0.35vw, 1.28rem);
+    font-weight: 700;
+    color: var(--text-primary);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .brief-desc {
+    font-size: 0.77rem;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  .winner-timeline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding-block-start: 6px;
+    border-block-start: 1px solid var(--border-subtle);
+    font-size: 0.71rem;
+    color: var(--text-muted);
+  }
+
+  .wt-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding-block: 2px;
+    padding-inline: 8px;
+    border-radius: var(--radius-pill);
+    background: rgba(7, 11, 20, 0.62);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 0.69rem;
+    color: var(--text-secondary);
+  }
+
+  .wt-chip.current {
+    border-color: var(--up-border);
+    background: rgba(16, 185, 129, 0.12);
+    color: var(--text-primary);
+  }
+
+  .wt-arrow {
+    color: var(--text-muted);
+    font-size: 0.72rem;
+  }
+
+  .badge.winner-tag {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.38);
+    font-size: 0.62rem;
+    padding-block: 1px;
+    padding-inline: 5px;
+    margin-inline-start: 4px;
+  }
+
   /* Chart Panel */
   .chart-panel {
     padding-block: 16px 14px;
