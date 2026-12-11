@@ -255,6 +255,7 @@
             <button type="button" class="legend-item active" data-series="orderFlow" aria-pressed="true"><i class="dot flow"></i>OrderFlow</button>
             <button type="button" class="legend-item active" data-series="ouGarch" aria-pressed="true"><i class="dot ougarch"></i>OU-GARCH</button>
             <button type="button" class="legend-item active" data-series="hmm" aria-pressed="true"><i class="dot hmm"></i>RegimeHMM</button>
+            <button type="button" class="legend-item active" data-series="marketBeta" aria-pressed="true"><i class="dot mbeta"></i>MarketBeta</button>
             <button type="button" class="legend-item active" data-series="ema" aria-pressed="true"><i class="dot ema"></i>EMA+Vol</button>
             <button type="button" class="legend-item active" data-series="ar1" aria-pressed="true"><i class="dot ar1"></i>AR(1)</button>
             <button type="button" class="legend-item active" data-series="shifts" aria-pressed="true"><i class="dot shift"></i>Shifts</button>
@@ -379,7 +380,7 @@
             <thead>
               <tr>
                 <th>Model</th>
-                <th>Weight</th>
+                <th id="weightColHeader">Weight (+15m)</th>
                 <th>+5m</th>
                 <th>+15m</th>
                 <th>+30m</th>
@@ -426,6 +427,47 @@
             <tbody id="ledgerBody"></tbody>
           </table>
         </div>
+      </div>
+    </section>
+
+    <section class="panel statarb-panel" aria-label="Statistical arbitrage and pairs dislocation scanner">
+      <div class="panel-head">
+        <div>
+          <h3>Stat-Arb &amp; Pairs Dislocation Scanner</h3>
+          <p class="panel-sub">Cointegrated equity pairs, ETF residuals, OU half-life, lag-1 lead-lag &amp; BOCPD spread-break protection · Click any row to load leg A</p>
+        </div>
+        <div class="statarb-actions">
+          <span id="statArbStatusBadge" class="badge neutral">Ready to scan</span>
+          <button type="button" id="scanArbBtn" class="btn">
+            <svg class="btn-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.75 8A5.25 5.25 0 1 1 4.3 11.7M2.75 8V4.75M2.75 8H6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Rescan Pairs</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="dispersionBar" class="dispersion-bar" aria-label="Cross-sectional basket dispersion">
+        <span class="muted">Scanning cross-sectional 60m basket dispersion…</span>
+      </div>
+
+      <div class="table-wrap">
+        <table class="statarb-table">
+          <thead>
+            <tr>
+              <th>Pair</th>
+              <th>Corr · β</th>
+              <th>Spread Z-Score</th>
+              <th>OU Half-Life</th>
+              <th>Lead-Lag (B→A)</th>
+              <th>BOCPD Spread</th>
+              <th>Signal &amp; Hedge Setup</th>
+            </tr>
+          </thead>
+          <tbody id="statArbBody">
+            <tr><td colspan="7" class="empty-row">Scanning live 5-minute pairs…</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
   </div>

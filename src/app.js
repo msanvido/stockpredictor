@@ -5,7 +5,9 @@ import {
   OrderFlowModel,
   OUGarchModel,
   RegimeHMMModel,
-  AdaptiveEnsembleWeighter,
+  CrossAssetModel,
+  HorizonAdaptiveWeighter,
+  TRADE_DEADZONE_PCT,
   evaluateDirectionalOutcome,
   buildEnsembleForecast,
 } from './models.js';
@@ -21,6 +23,7 @@ import {
   maxDrawdownFromReturns,
 } from './quantmath.js';
 import { fetchIntradayBars } from './data.js';
+import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js';
 import { StockForecastChart } from './chart.js';
 
 const HORIZON_KEYS = ['5m', '15m', '30m', '60m', 'eod'];
@@ -131,6 +134,7 @@ const MODEL_COLORS = {
   OrderFlow: 'flow',
   'OU-GARCH': 'ougarch',
   RegimeHMM: 'hmm',
+  MarketBeta: 'mbeta',
   'EMA+Vol': 'ema',
   'AR(1)': 'ar1',
 };
@@ -161,7 +165,13 @@ class StockPredictorApp {
     this.orderFlow = new OrderFlowModel();
     this.ouGarch = new OUGarchModel();
     this.hmm = new RegimeHMMModel();
-    this.weighter = new AdaptiveEnsembleWeighter();
+    this.crossAsset = new CrossAssetModel();
+    this.weighter = new HorizonAdaptiveWeighter(HORIZON_KEYS);
+
+    this.benchSymbol = 'QQQ';
+    this.benchBars = [];
+    this.benchByTime = new Map();
+    this.statArbLoaded = false;
 
     this.predictions = [];
     this.regimeShiftIndices = [];
@@ -256,6 +266,13 @@ class StockPredictorApp {
       this.stopTimer();
       this.loadTicker(this.activeTicker);
     });
+
+    const scanArbBtn = document.getElementById('scanArbBtn');
+    if (scanArbBtn) {
+      scanArbBtn.addEventListener('click', () => {
+        this.refreshStatArb(true);
+      });
+    }
 
     // Interactive chart legend toggles
     const legend = document.getElementById('chartLegend');
@@ -473,11 +490,20 @@ class StockPredictorApp {
 
     try {
       const customProxy = document.getElementById('proxyInput')?.value || '';
-      const data = await fetchIntradayBars(symbol, customProxy);
+      const benchSym = symbol === 'QQQ' ? 'SPY' : 'QQQ';
+      this.benchSymbol = benchSym;
+
+      const [data, benchData] = await Promise.all([
+        fetchIntradayBars(symbol, customProxy),
+        fetchCachedBars(benchSym, customProxy).catch(() => null),
+      ]);
       if (seq !== this.loadSeq) return; // ignore stale fetch from an earlier ticker click
 
+      seedBarCache(symbol, data);
       this.liveQuote = data.quote || null;
       this.dataSource = data.source || '';
+      this.benchBars = benchData?.bars || [];
+      this.benchByTime = new Map(this.benchBars.map((b) => [b.time, b]));
 
       // Keep up to the most recent 320 bars so BOCPD & scoring stay fast and responsive
       this.allBars = data.bars.length > 320 ? data.bars.slice(-320) : data.bars;
@@ -496,7 +522,7 @@ class StockPredictorApp {
       this.setLoadingState(
         true,
         `Recomputing ${symbol} predictions…`,
-        `Running BOCPD, OrderFlow & Adaptive Ensemble (${this.visibleBars.length} bars)`
+        `Running BOCPD, OrderFlow, OU-GARCH, HMM & ${benchSym} Beta (${this.visibleBars.length} bars)`
       );
       await this.nextPaintFrame();
       if (seq !== this.loadSeq) return;
@@ -510,6 +536,12 @@ class StockPredictorApp {
           : `Live · ${this.visibleBars.length} bars`,
         data.source
       );
+
+      // Run initial background Stat-Arb scan once after main chart renders
+      if (!this.statArbLoaded) {
+        this.statArbLoaded = true;
+        this.refreshStatArb(false);
+      }
     } finally {
       if (seq === this.loadSeq) {
         this.setLoadingState(false);
@@ -527,7 +559,8 @@ class StockPredictorApp {
     this.orderFlow = new OrderFlowModel();
     this.ouGarch = new OUGarchModel();
     this.hmm = new RegimeHMMModel();
-    this.weighter = new AdaptiveEnsembleWeighter();
+    this.crossAsset = new CrossAssetModel();
+    this.weighter = new HorizonAdaptiveWeighter(HORIZON_KEYS);
     this.predictions = [];
     this.regimeShiftIndices = [];
     this.scoredMarkers = [];
@@ -546,11 +579,14 @@ class StockPredictorApp {
 
     let latestState = null;
     let latestVolScale = 1.0;
+    let prevBenchClose = null;
 
     for (let i = 0; i < this.visibleBars.length; i++) {
       const bar = this.visibleBars[i];
       const flow = this.orderFlow.update(bar);
       this.ema.update(bar.close, this.volumeAdaptive ? flow.relVol : 1.0);
+      const benchBar = this.benchByTime.get(bar.time);
+
       if (i > 0) {
         const logRet = Math.log(bar.close / this.visibleBars[i - 1].close);
         latestState = this.bocpd.update(logRet, {
@@ -560,6 +596,13 @@ class StockPredictorApp {
         this.ar1.update(logRet);
         this.ouGarch.update(bar.close, logRet);
         this.hmm.update(logRet);
+
+        if (benchBar && benchBar.close > 0) {
+          const bRet = prevBenchClose ? Math.log(benchBar.close / prevBenchClose) : null;
+          this.crossAsset.update(bar.close, benchBar.close, logRet, bRet);
+          prevBenchClose = benchBar.close;
+        }
+
         latestVolScale = initVol / Math.max(latestState.predStd, 1e-6);
 
         if (latestState.isRegimeShift) {
@@ -572,6 +615,10 @@ class StockPredictorApp {
         }
       } else {
         this.ouGarch.update(bar.close, null);
+        if (benchBar && benchBar.close > 0) {
+          this.crossAsset.update(bar.close, benchBar.close, null, null);
+          prevBenchClose = benchBar.close;
+        }
       }
     }
 
@@ -586,23 +633,27 @@ class StockPredictorApp {
     const fFc = this.orderFlow.forecast(bar.close, specs, predStd);
     const ougFc = this.ouGarch.forecast(bar.close, specs);
     const hmmFc = this.hmm.forecast(bar.close, specs);
-    const adaptiveWeights = this.weighter.getWeights(this.volumeAdaptive);
+    const useMarketBeta = this.crossAsset.ready;
+    const mbetaFc = useMarketBeta ? this.crossAsset.forecast(bar.close, specs, predStd) : null;
+    const weightsByHorizon = this.weighter.getAllWeights(this.volumeAdaptive, useMarketBeta);
 
     const ensInputs = {
       BOCPD: bFc,
       ...(this.volumeAdaptive ? { OrderFlow: fFc } : {}),
       'OU-GARCH': ougFc,
       RegimeHMM: hmmFc,
+      ...(mbetaFc ? { MarketBeta: mbetaFc } : {}),
       'EMA+Vol': eFc,
       'AR(1)': aFc,
     };
-    const ensFc = buildEnsembleForecast(bar.close, ensInputs, specs, adaptiveWeights);
+    const ensFc = buildEnsembleForecast(bar.close, ensInputs, specs, weightsByHorizon);
 
     const modelMap = {
       BOCPD: bFc,
       OrderFlow: fFc,
       'OU-GARCH': ougFc,
       RegimeHMM: hmmFc,
+      ...(mbetaFc ? { MarketBeta: mbetaFc } : {}),
       'EMA+Vol': eFc,
       'AR(1)': aFc,
       Ensemble: ensFc,
@@ -637,6 +688,7 @@ class StockPredictorApp {
           model: modelName,
           predPrice: item.price,
           predDir: item.direction,
+          inDeadzone: Boolean(item.inDeadzone),
           agreeCount,
           totalBase,
           actualPrice: null,
@@ -665,7 +717,7 @@ class StockPredictorApp {
         p.correct = outcome.correct;
 
         if (p.model !== 'Ensemble' && outcome.outcomeType !== 'flat') {
-          this.weighter.observe(p.model, outcome.asymLossPct);
+          this.weighter.observe(p.horizonKey, p.model, outcome.asymLossPct);
         }
 
         if (p.model === 'Ensemble' && p.horizonKey === '15m') {
@@ -730,6 +782,12 @@ class StockPredictorApp {
     this.ar1.update(logRet);
     this.ouGarch.update(nextBar.close, logRet);
     this.hmm.update(logRet);
+    const benchNow = this.benchByTime.get(nextBar.time);
+    const benchPrev = this.benchByTime.get(prevBar.time);
+    if (benchNow && benchNow.close > 0) {
+      const bRet = benchPrev && benchPrev.close > 0 ? Math.log(benchNow.close / benchPrev.close) : null;
+      this.crossAsset.update(nextBar.close, benchNow.close, logRet, bRet);
+    }
 
     if (state.isRegimeShift) {
       this.regimeShiftIndices.push(i);
@@ -796,7 +854,11 @@ class StockPredictorApp {
     const orderFlowFc = this.orderFlow.forecast(lastBar.close, specs, latestState.predStd);
     const ouGarchFc = this.ouGarch.forecast(lastBar.close, specs);
     const hmmFc = this.hmm.forecast(lastBar.close, specs);
-    const adaptiveWeights = this.weighter.getWeights(this.volumeAdaptive);
+    const useMarketBeta = this.crossAsset.ready;
+    const marketBetaFc = useMarketBeta ? this.crossAsset.forecast(lastBar.close, specs, latestState.predStd) : null;
+    const weightsByHorizon = this.weighter.getAllWeights(this.volumeAdaptive, useMarketBeta);
+    const activeHorizonWeights = weightsByHorizon[this.errorHorizonKey] || weightsByHorizon['15m'];
+
     const ensembleFc = buildEnsembleForecast(
       lastBar.close,
       {
@@ -804,11 +866,12 @@ class StockPredictorApp {
         ...(this.volumeAdaptive ? { OrderFlow: orderFlowFc } : {}),
         'OU-GARCH': ouGarchFc,
         RegimeHMM: hmmFc,
+        ...(marketBetaFc ? { MarketBeta: marketBetaFc } : {}),
         'EMA+Vol': emaFc,
         'AR(1)': ar1Fc,
       },
       specs,
-      adaptiveWeights
+      weightsByHorizon
     );
 
     // 1. Price KPI (with real-time price & full date/time)
@@ -950,11 +1013,12 @@ class StockPredictorApp {
       const flw = this.volumeAdaptive ? orderFlowFc[h.key] : null;
       const oug = ouGarchFc[h.key];
       const hmm = hmmFc[h.key];
+      const mb = marketBetaFc?.[h.key];
       if (!ens || !boc) continue;
 
       const isUp = ens.direction === 'UP';
-      const dirClass = isUp ? 'up' : 'down';
-      const arrow = isUp ? '▲' : '▼';
+      const dirClass = ens.inDeadzone ? 'neutral' : isUp ? 'up' : 'down';
+      const arrow = ens.inDeadzone ? '•' : isUp ? '▲' : '▼';
 
       // Position of ensemble target within BOCPD +/- 1 sigma range
       const span = Math.max(1e-6, boc.upper1 - boc.lower1);
@@ -966,12 +1030,17 @@ class StockPredictorApp {
         flw?.direction,
         oug?.direction,
         hmm?.direction,
+        mb?.direction,
         ema?.direction,
         ar1?.direction,
       ].filter(Boolean);
       const agreeCount = dirs.filter((d) => d === ens.direction).length;
       const totalBase = dirs.length;
-      const agreeLabel = agreeCount === totalBase ? `${totalBase}/${totalBase} Consensus` : `${agreeCount}/${totalBase} Agree`;
+      const agreeLabel = ens.inDeadzone
+        ? `HOLD (<${TRADE_DEADZONE_PCT}% spread)`
+        : agreeCount === totalBase
+        ? `${totalBase}/${totalBase} Consensus`
+        : `${agreeCount}/${totalBase} Agree`;
 
       // GARCH 95% VaR & Expected Shortfall (CVaR) for this horizon (Level 5 + Level 8)
       const sigmaK = oug?.sigmaK ?? latestState.predStd * Math.sqrt(h.steps);
@@ -1049,6 +1118,7 @@ class StockPredictorApp {
           correct: o.correct,
           agreeCount: p.agreeCount,
           totalBase: p.totalBase,
+          inDeadzone: Boolean(p.inDeadzone),
         };
         allHorizonErrors.push(entry);
 
@@ -1094,6 +1164,7 @@ class StockPredictorApp {
         OrderFlow: orderFlowFc,
         'OU-GARCH': ouGarchFc,
         RegimeHMM: hmmFc,
+        ...(marketBetaFc ? { MarketBeta: marketBetaFc } : {}),
         'EMA+Vol': emaFc,
         'AR(1)': ar1Fc,
       },
@@ -1106,7 +1177,7 @@ class StockPredictorApp {
     this.renderQuantDiagnostics(ouGarchFc, filteredErrors, startIdx);
 
     // Accuracy Scorecard & Live Ledger
-    this.renderScorecard(adaptiveWeights, windowWinnerModel);
+    this.renderScorecard(activeHorizonWeights, windowWinnerModel);
     this.renderLedger();
 
     // Chart
@@ -1118,6 +1189,7 @@ class StockPredictorApp {
       orderFlowForecast: orderFlowFc,
       ouGarchForecast: ouGarchFc,
       hmmForecast: hmmFc,
+      marketBetaForecast: marketBetaFc,
       ensembleForecast: ensembleFc,
       regimeShiftIndices: this.regimeShiftIndices,
       scoredMarkers: horizonScoredMarkers,
@@ -1149,26 +1221,40 @@ class StockPredictorApp {
         minute: '2-digit',
       });
       const isUp = ensFc.direction === 'UP';
-      const sideLabel = isUp ? 'LONG ▲' : 'SHORT ▼';
+      const sideLabel = ensFc.inDeadzone
+        ? 'HOLD · <5bps'
+        : isUp
+        ? 'LONG ▲'
+        : 'SHORT ▼';
       const pctStr = `${ensFc.expectedPct >= 0 ? '+' : ''}${ensFc.expectedPct.toFixed(2)}%`;
 
       targetBadge.textContent = `${this.activeTicker} ${hLabel} · Target ${targetTimeStr}`;
       callHeadline.textContent = `$${ensFc.price.toFixed(2)} (${pctStr})`;
       callDirBadge.textContent = sideLabel;
-      callDirBadge.className = `badge ${isUp ? 'up' : 'down'}`;
+      callDirBadge.className = `badge ${ensFc.inDeadzone ? 'neutral' : isUp ? 'up' : 'down'}`;
 
       const conePart = bocFc
         ? ` · BOCPD ±1σ band: $${bocFc.lower1.toFixed(2)}–$${bocFc.upper1.toFixed(2)}`
         : '';
       const modeHint = hKey === 'eod' ? `4:00 PM ET closing price (${hSpec.subLabel})` : `5-min close at ${targetTimeStr} (${hLabel})`;
+      const dzHint = ensFc.inDeadzone
+        ? ' · <strong>Inside 5 bps spread deadzone (no trade)</strong>'
+        : '';
       callExplain.innerHTML =
-        `Predicting <strong>${this.activeTicker}</strong> ${modeHint} vs. current <strong>$${lastBar.close.toFixed(2)}</strong> via the Adaptive Ensemble${conePart}.`;
+        `Predicting <strong>${this.activeTicker}</strong> ${modeHint} vs. current <strong>$${lastBar.close.toFixed(2)}</strong> via per-horizon Adaptive Ensemble${conePart}${dzHint}.`;
     }
 
     // 2. Right Card: Dynamic Past-Window Winner + 3-block Winner History Timeline
-    const candidateModels = this.volumeAdaptive
-      ? ['Ensemble', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'EMA+Vol', 'AR(1)']
-      : ['Ensemble', 'BOCPD', 'OU-GARCH', 'RegimeHMM', 'EMA+Vol', 'AR(1)'];
+    const candidateModels = [
+      'Ensemble',
+      'BOCPD',
+      ...(this.volumeAdaptive ? ['OrderFlow'] : []),
+      'OU-GARCH',
+      'RegimeHMM',
+      ...(allForecasts.MarketBeta ? ['MarketBeta'] : []),
+      'EMA+Vol',
+      'AR(1)',
+    ];
 
     const evaluateWindow = (minBarIdx, maxBarIdx) => {
       const ranked = [];
@@ -1340,12 +1426,16 @@ class StockPredictorApp {
       sigFoot.textContent = 'Need ≥10 scored calls for t-stat & DSR';
     }
 
-    // 4. Level 8: High-Conviction Empirical Half-Kelly (showing p & b), GARCH 95% VaR/ES & MaxDD
+    // 4. Level 8: High-Conviction Empirical Half-Kelly (excludes 5bps deadzone noise), GARCH 95% VaR/ES & MaxDD
     const hLabel = HORIZON_LABELS[this.errorHorizonKey] || this.errorHorizonKey;
-    const minAgree = this.volumeAdaptive ? 5 : 4;
-    const totalModels = this.volumeAdaptive ? 6 : 5;
+    const totalModels = (this.volumeAdaptive ? 6 : 5) + (this.crossAsset.ready ? 1 : 0);
+    const minAgree = Math.max(4, totalModels - 2);
     const highConv = filteredErrors.filter(
-      (e) => typeof e.agreeCount === 'number' && e.agreeCount >= minAgree && e.outcomeType !== 'flat'
+      (e) =>
+        typeof e.agreeCount === 'number' &&
+        e.agreeCount >= minAgree &&
+        !e.inDeadzone &&
+        e.outcomeType !== 'flat'
     );
     const nonFlatAll = filteredErrors.filter((e) => e.outcomeType !== 'flat');
     const useHighConv = highConv.length >= 6;
@@ -1452,7 +1542,11 @@ class StockPredictorApp {
   renderScorecard(adaptiveWeights = {}, windowWinnerModel = null) {
     const tbody = document.getElementById('scorecardBody');
     tbody.innerHTML = '';
-    const models = ['Ensemble', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'EMA+Vol', 'AR(1)'];
+    const weightHdr = document.getElementById('weightColHeader');
+    if (weightHdr) {
+      weightHdr.textContent = `Weight (${HORIZON_LABELS[this.errorHorizonKey] || this.errorHorizonKey})`;
+    }
+    const models = ['Ensemble', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'MarketBeta', 'EMA+Vol', 'AR(1)'];
 
     const stats = models.map((m) => {
       let totalCorrect = 0;
@@ -1665,6 +1759,134 @@ class StockPredictorApp {
         <td>${statusBadge}</td>
       `;
       tbody.appendChild(tr);
+    }
+  }
+
+  async refreshStatArb(forceRefresh = false) {
+    const statusBadge = document.getElementById('statArbStatusBadge');
+    const scanBtn = document.getElementById('scanArbBtn');
+    const tbody = document.getElementById('statArbBody');
+    const dispEl = document.getElementById('dispersionBar');
+    if (!tbody) return;
+
+    if (statusBadge) {
+      statusBadge.textContent = 'Scanning pairs…';
+      statusBadge.className = 'badge info';
+    }
+    if (scanBtn) scanBtn.disabled = true;
+
+    try {
+      const customProxy = document.getElementById('proxyInput')?.value || '';
+      const result = await runStatArbScan(this.tickers, customProxy, forceRefresh);
+      const { pairs, dispersion, scannedAt, symbolCount } = result;
+
+      // Render Cross-Sectional Basket Dispersion
+      if (dispEl && dispersion) {
+        const { laggard, leader, spreadPct, count } = dispersion;
+        dispEl.innerHTML = `
+          <span class="disp-item"><strong>Basket Dispersion (${count} stocks · 60m):</strong> <span class="badge info">${spreadPct.toFixed(2)}% spread</span></span>
+          <span class="disp-item"><span class="muted">Oversold (Long):</span> <strong class="text-up">${laggard.sym} ${laggard.ret60Pct >= 0 ? '+' : ''}${laggard.ret60Pct.toFixed(2)}%</strong></span>
+          <span class="disp-item"><span class="muted">Overbought (Short):</span> <strong class="text-down">${leader.sym} ${leader.ret60Pct >= 0 ? '+' : ''}${leader.ret60Pct.toFixed(2)}%</strong></span>
+        `;
+      }
+
+      tbody.innerHTML = '';
+      if (!pairs.length) {
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-row">Unable to align pair bars for stat-arb scan.</td></tr>`;
+      } else {
+        for (const pair of pairs) {
+          const tr = document.createElement('tr');
+          tr.title = `Click to load ${pair.symA} in the main chart`;
+          tr.addEventListener('click', () => {
+            if (!this.tickers.includes(pair.symA)) {
+              this.tickers.push(pair.symA);
+              this.renderTickerPills();
+            }
+            if (pair.symA !== this.activeTicker) {
+              this.stopTimer();
+              this.loadTicker(pair.symA);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }
+          });
+
+          const zClamped = Math.max(-3, Math.min(3, pair.zScore));
+          const zMag = (Math.abs(zClamped) / 3) * 50;
+          const zLeft = zClamped >= 0 ? 50 : 50 - zMag;
+          const zColor =
+            Math.abs(pair.zScore) >= 1.75
+              ? pair.zScore < 0
+                ? 'var(--up-bright)'
+                : 'var(--down-bright)'
+              : Math.abs(pair.zScore) >= 1.15
+              ? 'var(--amber)'
+              : 'var(--blue-bright)';
+
+          const hlStr = Number.isFinite(pair.halfLifeMin)
+            ? pair.halfLifeMin >= 120
+              ? `${(pair.halfLifeMin / 60).toFixed(1)}h`
+              : `${Math.round(pair.halfLifeMin)}m`
+            : '∞';
+          const hlCls = Number.isFinite(pair.halfLifeMin) && pair.halfLifeMin <= 120 ? 'text-up' : 'muted';
+
+          const llStr = `${pair.leadLag >= 0 ? '+' : ''}${pair.leadLag.toFixed(2)}`;
+          const llCls = Math.abs(pair.leadLag) >= 0.1 ? 'text-info' : 'muted';
+
+          const regimeHtml = pair.breakRisk
+            ? `<span class="badge down">⚠ Break (${(pair.cpProb * 100).toFixed(0)}%)</span>`
+            : `<span class="badge up">Intact</span>`;
+
+          let sigCls = 'neutral';
+          if (pair.signalType === 'long_spread') sigCls = 'up';
+          else if (pair.signalType === 'short_spread') sigCls = 'down';
+          else if (pair.signalType === 'watch') sigCls = 'warn';
+          else if (pair.signalType === 'break') sigCls = 'down';
+          else if (pair.signalType === 'leadlag') sigCls = 'info';
+
+          tr.innerHTML = `
+            <td>
+              <div class="pair-cell">
+                <span class="pair-title">${pair.symA} / ${pair.symB}</span>
+                <span class="muted">${pair.sector} · $${pair.priceA.toFixed(2)} / $${pair.priceB.toFixed(2)}</span>
+              </div>
+            </td>
+            <td>${pair.corr.toFixed(2)} <span class="muted">· β=${pair.beta.toFixed(2)}</span></td>
+            <td>
+              <div class="z-cell">
+                <span style="color: ${zColor}; font-weight: 700;">${pair.zScore >= 0 ? '+' : ''}${pair.zScore.toFixed(2)}σ</span>
+                <div class="z-meter" aria-hidden="true">
+                  <div class="z-meter-mid"></div>
+                  <div class="z-meter-fill" style="left: ${zLeft.toFixed(1)}%; width: ${zMag.toFixed(1)}%; background: ${zColor};"></div>
+                </div>
+              </div>
+            </td>
+            <td class="${hlCls}">${hlStr}</td>
+            <td class="${llCls}">${llStr}</td>
+            <td>${regimeHtml}</td>
+            <td>
+              <div class="setup-cell">
+                <span class="badge ${sigCls}">${pair.signalText}</span>
+                <span class="setup-note">${pair.tradeNote}</span>
+              </div>
+            </td>
+          `;
+          tbody.appendChild(tr);
+        }
+      }
+
+      const activeCount = pairs.filter((p) => p.signalType === 'long_spread' || p.signalType === 'short_spread').length;
+      const watchCount = pairs.filter((p) => p.signalType === 'watch').length;
+      const timeStr = new Date(scannedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      if (statusBadge) {
+        statusBadge.textContent = `${symbolCount} syms · ${activeCount} active · ${watchCount} watch (${timeStr})`;
+        statusBadge.className = `badge ${activeCount > 0 ? 'up' : watchCount > 0 ? 'warn' : 'neutral'}`;
+      }
+    } catch {
+      if (statusBadge) {
+        statusBadge.textContent = 'Scan failed';
+        statusBadge.className = 'badge down';
+      }
+    } finally {
+      if (scanBtn) scanBtn.disabled = false;
     }
   }
 }

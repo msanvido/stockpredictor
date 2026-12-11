@@ -47,6 +47,7 @@
     --pink: #f472b6;
     --teal: #14b8a6;
     --orange: #fb923c;
+    --indigo: #818cf8;
 
     --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -1171,6 +1172,7 @@
   .dot.flow { background: var(--pink); box-shadow: 0 0 6px rgba(244, 114, 182, 0.55); }
   .dot.ougarch { background: var(--teal); box-shadow: 0 0 6px rgba(20, 184, 166, 0.55); }
   .dot.hmm { background: var(--orange); box-shadow: 0 0 6px rgba(251, 146, 60, 0.55); }
+  .dot.mbeta { background: var(--indigo); box-shadow: 0 0 6px rgba(129, 140, 248, 0.55); }
   .dot.ema { background: var(--amber); }
   .dot.ar1 { background: var(--purple); }
   .dot.shift { background: transparent; border: 1.5px dashed var(--amber); }
@@ -1697,6 +1699,93 @@
 
   .ledger-pills {
     align-self: center;
+  }
+
+  /* Stat-Arb & Pairs Scanner Panel */
+  .statarb-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .dispersion-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-block: 10px;
+    padding-inline: 14px;
+    border-radius: var(--radius-md);
+    background: rgba(7, 11, 20, 0.58);
+    border: 1px solid var(--border-subtle);
+    font-size: 0.76rem;
+    color: var(--text-secondary);
+  }
+
+  .disp-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+  }
+
+  .statarb-table tbody tr {
+    cursor: pointer;
+  }
+
+  .pair-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .pair-title {
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .z-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-inline-size: 108px;
+  }
+
+  .z-meter {
+    position: relative;
+    inline-size: 100%;
+    block-size: 5px;
+    border-radius: var(--radius-pill);
+    background: rgba(148, 163, 184, 0.16);
+    overflow: clip;
+  }
+
+  .z-meter-mid {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 50%;
+    inline-size: 1.5px;
+    background: rgba(226, 232, 240, 0.4);
+  }
+
+  .z-meter-fill {
+    position: absolute;
+    inset-block: 0;
+    border-radius: var(--radius-pill);
+  }
+
+  .setup-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .setup-note {
+    font-family: var(--font-sans);
+    font-size: 0.7rem;
+    color: var(--text-muted);
   }
 }
 

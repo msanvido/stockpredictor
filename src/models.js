@@ -19,6 +19,8 @@ import {
   hmmFilterStep,
 } from './quantmath.js';
 
+export const TRADE_DEADZONE_PCT = 0.05; // 5 bps (0.05%) round-trip spread/slippage deadzone
+
 export class OrderFlowModel {
   constructor({ cmfWindow = 12, vwapWindow = 78, volBaselineWindow = 24 } = {}) {
     this.cmfWindow = cmfWindow;
@@ -573,8 +575,174 @@ export class RegimeHMMModel {
   }
 }
 
+/**
+ * Cross-Asset Lead-Lag & Beta Residual Model (Level 5 + Level 8):
+ * Uses a liquid market benchmark (QQQ for stocks, SPY for QQQ) to extract:
+ *  - Rolling CAPM beta (Cov(r_i, r_m) / Var(r_m))
+ *  - Lag-1 lead-lag correlation Corr(r_m[t-1], r_i[t]) for +5m/+15m catch-up
+ *  - Beta-adjusted log-price spread s_t = ln(P_i) - beta * ln(P_m) with OU mean-reversion
+ * Strictly causal — only aligns benchmark bars with timestamp <= current bar.
+ */
+export class CrossAssetModel {
+  constructor({ windowSize = 90 } = {}) {
+    this.windowSize = windowSize;
+    this.reset();
+  }
+
+  reset() {
+    this.stockRets = [];
+    this.benchRets = [];
+    this.stockLogs = [];
+    this.benchLogs = [];
+    this.beta = 1.0;
+    this.leadLag = 0;
+    this.spreadZ = 0;
+    this.halfLifeBars = Infinity;
+    this.lastBenchRet = 0;
+    this.ready = false;
+  }
+
+  update(stockClose, benchClose, stockRet = null, benchRet = null) {
+    if (!(stockClose > 0) || !(benchClose > 0)) return this.getTelemetry();
+    this.stockLogs.push(Math.log(stockClose));
+    this.benchLogs.push(Math.log(benchClose));
+    if (this.stockLogs.length > this.windowSize) {
+      this.stockLogs.shift();
+      this.benchLogs.shift();
+    }
+
+    if (stockRet !== null && benchRet !== null && Number.isFinite(stockRet) && Number.isFinite(benchRet)) {
+      this.stockRets.push(stockRet);
+      this.benchRets.push(benchRet);
+      this.lastBenchRet = benchRet;
+      if (this.stockRets.length > this.windowSize) {
+        this.stockRets.shift();
+        this.benchRets.shift();
+      }
+    }
+
+    const n = this.stockRets.length;
+    if (n >= 20) {
+      // Rolling OLS beta on returns
+      let ms = 0;
+      let mb = 0;
+      for (let i = 0; i < n; i++) {
+        ms += this.stockRets[i];
+        mb += this.benchRets[i];
+      }
+      ms /= n;
+      mb /= n;
+      let cov = 0;
+      let vb = 0;
+      for (let i = 0; i < n; i++) {
+        const ds = this.stockRets[i] - ms;
+        const db = this.benchRets[i] - mb;
+        cov += ds * db;
+        vb += db * db;
+      }
+      const rawBeta = vb > 1e-12 ? cov / vb : 1.0;
+      this.beta = Math.max(-2.5, Math.min(4.5, rawBeta));
+
+      // Lag-1 lead-lag correlation: Corr(benchRet[t-1], stockRet[t])
+      let llNum = 0;
+      let d1 = 0;
+      let d2 = 0;
+      for (let i = 1; i < n; i++) {
+        const bPrev = this.benchRets[i - 1] - mb;
+        const sCur = this.stockRets[i] - ms;
+        llNum += bPrev * sCur;
+        d1 += bPrev * bPrev;
+        d2 += sCur * sCur;
+      }
+      this.leadLag = d1 > 1e-12 && d2 > 1e-12 ? Math.max(-0.4, Math.min(0.4, llNum / Math.sqrt(d1 * d2))) : 0;
+
+      // Beta-adjusted log-price spread & z-score
+      const mLen = this.stockLogs.length;
+      const spread = new Array(mLen);
+      let sSum = 0;
+      for (let i = 0; i < mLen; i++) {
+        spread[i] = this.stockLogs[i] - this.beta * this.benchLogs[i];
+        sSum += spread[i];
+      }
+      const sMean = sSum / mLen;
+      let sVar = 0;
+      for (let i = 0; i < mLen; i++) sVar += (spread[i] - sMean) ** 2;
+      const sStd = Math.sqrt(sVar / mLen);
+      this.spreadZ = sStd > 1e-8 ? (spread[mLen - 1] - sMean) / sStd : 0;
+
+      const ou = fitOrnsteinUhlenbeck(spread);
+      this.halfLifeBars = ou.halfLife;
+      this.ready = true;
+    }
+
+    return this.getTelemetry();
+  }
+
+  getTelemetry() {
+    return {
+      ready: this.ready,
+      beta: this.beta,
+      leadLag: this.leadLag,
+      spreadZ: this.spreadZ,
+      halfLifeBars: this.halfLifeBars,
+    };
+  }
+
+  forecast(currentPrice, horizons = [1, 3, 6, 12], predStd = 0.002) {
+    const out = {};
+    const safeStd = Math.max(predStd, 1e-5);
+    const hasReversion =
+      this.ready && Number.isFinite(this.halfLifeBars) && this.halfLifeBars >= 2 && this.halfLifeBars <= 90;
+    const lambda = hasReversion ? -Math.log(2) / this.halfLifeBars : 0;
+
+    for (const item of horizons) {
+      const key = typeof item === 'object' ? item.key : item;
+      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+
+      if (!this.ready) {
+        out[key] = {
+          key,
+          steps: k,
+          minutes: k * 5,
+          label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+          price: currentPrice,
+          direction: 'UP',
+          expectedPct: 0,
+        };
+        continue;
+      }
+
+      // 1. Short-horizon benchmark lead-lag impulse (decays rapidly after +15m)
+      const leadWeight = Math.abs(this.leadLag) > 0.03 ? this.leadLag * Math.pow(0.7, k - 1) : 0;
+      const leadSignal = leadWeight * this.lastBenchRet * Math.max(0.5, Math.min(2.5, Math.abs(this.beta)));
+
+      // 2. Beta-adjusted residual spread reversion toward benchmark equilibrium
+      let residualRevert = 0;
+      if (hasReversion && Math.abs(this.spreadZ) > 0.35) {
+        const revertFrac = 1 - Math.exp(lambda * k);
+        // Scale z-score reversion smoothly in return units
+        residualRevert = -Math.max(-2.5, Math.min(2.5, this.spreadZ)) * safeStd * 0.45 * revertFrac;
+      }
+
+      const maxMove = safeStd * Math.sqrt(k) * 1.15;
+      const logRetK = Math.max(-maxMove, Math.min(maxMove, leadSignal + residualRevert));
+
+      out[key] = {
+        key,
+        steps: k,
+        minutes: k * 5,
+        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+        price: currentPrice * Math.exp(logRetK),
+        direction: logRetK >= 0 ? 'UP' : 'DOWN',
+        expectedPct: (Math.exp(logRetK) - 1) * 100,
+      };
+    }
+    return out;
+  }
+}
+
 export class AdaptiveEnsembleWeighter {
-  constructor({ eta = 2.2, ewmaAlpha = 0.08, minWeight = 0.06 } = {}) {
+  constructor({ eta = 2.2, ewmaAlpha = 0.08, minWeight = 0.05 } = {}) {
     this.eta = eta;
     this.ewmaAlpha = ewmaAlpha;
     this.minWeight = minWeight;
@@ -598,25 +766,31 @@ export class AdaptiveEnsembleWeighter {
     }
   }
 
-  getWeights(useOrderFlow = true) {
+  getWeights(useOrderFlow = true, useMarketBeta = false) {
     const priors = useOrderFlow
       ? {
-          BOCPD: 0.22,
-          OrderFlow: 0.22,
-          'OU-GARCH': 0.18,
-          RegimeHMM: 0.14,
-          'EMA+Vol': 0.14,
-          'AR(1)': 0.10,
+          BOCPD: 0.20,
+          OrderFlow: 0.20,
+          'OU-GARCH': 0.16,
+          RegimeHMM: 0.13,
+          'EMA+Vol': 0.13,
+          'AR(1)': 0.08,
+          ...(useMarketBeta ? { MarketBeta: 0.10 } : {}),
         }
       : {
-          BOCPD: 0.28,
-          'OU-GARCH': 0.22,
-          RegimeHMM: 0.16,
-          'EMA+Vol': 0.20,
-          'AR(1)': 0.14,
+          BOCPD: 0.25,
+          'OU-GARCH': 0.20,
+          RegimeHMM: 0.15,
+          'EMA+Vol': 0.18,
+          'AR(1)': 0.12,
+          ...(useMarketBeta ? { MarketBeta: 0.10 } : {}),
         };
 
+    // Normalize base priors
     const models = Object.keys(priors);
+    const pSum = models.reduce((s, m) => s + priors[m], 0);
+    for (const m of models) priors[m] /= pSum;
+
     const ready = models.every((m) => (this.counts[m] || 0) >= 3);
     if (!ready) return { ...priors };
 
@@ -646,11 +820,51 @@ export class AdaptiveEnsembleWeighter {
   }
 }
 
+/**
+ * Per-Horizon Adaptive Weighter: maintains a dedicated online Hedge weighter
+ * for each horizon ('5m', '15m', '30m', '60m', 'eod') so short-horizon noise
+ * never corrupts long-horizon weights and vice versa.
+ */
+export class HorizonAdaptiveWeighter {
+  constructor(horizonKeys = ['5m', '15m', '30m', '60m', 'eod'], opts = {}) {
+    this.horizonKeys = horizonKeys;
+    this.opts = opts;
+    this.reset();
+  }
+
+  reset() {
+    this.byHorizon = {};
+    for (const k of this.horizonKeys) {
+      this.byHorizon[k] = new AdaptiveEnsembleWeighter(this.opts);
+    }
+  }
+
+  observe(horizonKey, modelName, asymLossPct) {
+    if (!this.byHorizon[horizonKey]) {
+      this.byHorizon[horizonKey] = new AdaptiveEnsembleWeighter(this.opts);
+    }
+    this.byHorizon[horizonKey].observe(modelName, asymLossPct);
+  }
+
+  getWeightsForHorizon(horizonKey, useOrderFlow = true, useMarketBeta = false) {
+    const w = this.byHorizon[horizonKey] || this.byHorizon[this.horizonKeys[0]];
+    return w.getWeights(useOrderFlow, useMarketBeta);
+  }
+
+  getAllWeights(useOrderFlow = true, useMarketBeta = false) {
+    const out = {};
+    for (const k of this.horizonKeys) {
+      out[k] = this.getWeightsForHorizon(k, useOrderFlow, useMarketBeta);
+    }
+    return out;
+  }
+}
+
 export function buildEnsembleForecast(
   currentPrice,
   modelForecasts,
   horizons = [1, 3, 6, 12],
-  weights = null
+  weightsByHorizon = null
 ) {
   const out = {};
   const availableModels = Object.keys(modelForecasts).filter((m) => modelForecasts[m]);
@@ -659,13 +873,17 @@ export function buildEnsembleForecast(
   for (const item of horizons) {
     const key = typeof item === 'object' ? item.key : item;
     const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+    // Support either per-horizon weight map { '5m': {...}, ... } or flat weight map
+    const wMap = weightsByHorizon?.[key] && typeof weightsByHorizon[key] === 'object'
+      ? weightsByHorizon[key]
+      : weightsByHorizon;
 
     let weightedPrice = 0;
     let weightSum = 0;
     for (const m of availableModels) {
       const fc = modelForecasts[m]?.[key];
       if (!fc || !Number.isFinite(fc.price)) continue;
-      const w = weights?.[m] ?? 1 / availableModels.length;
+      const w = wMap?.[m] ?? 1 / availableModels.length;
       weightedPrice += w * fc.price;
       weightSum += w;
     }
@@ -673,6 +891,7 @@ export function buildEnsembleForecast(
 
     const price = weightedPrice / weightSum;
     const expectedPct = ((price / currentPrice) - 1) * 100;
+    const inDeadzone = Math.abs(expectedPct) < TRADE_DEADZONE_PCT;
     out[key] = {
       key,
       steps: k,
@@ -680,6 +899,8 @@ export function buildEnsembleForecast(
       label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
       price,
       direction: price >= currentPrice ? 'UP' : 'DOWN',
+      signal: inDeadzone ? 'HOLD' : price >= currentPrice ? 'UP' : 'DOWN',
+      inDeadzone,
       expectedPct,
     };
   }

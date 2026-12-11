@@ -33,6 +33,7 @@ export class StockForecastChart {
       orderFlow: true,
       ouGarch: true,
       hmm: true,
+      marketBeta: true,
       ema: true,
       ar1: true,
       shifts: true,
@@ -70,6 +71,7 @@ export class StockForecastChart {
       orderFlowForecast,
       ouGarchForecast,
       hmmForecast,
+      marketBetaForecast,
       ensembleForecast,
       regimeShiftIndices = [],
       scoredMarkers = [],
@@ -155,6 +157,7 @@ export class StockForecastChart {
         this.visibility.orderFlow ? orderFlowForecast?.[h.key] : null,
         this.visibility.ouGarch ? ouGarchForecast?.[h.key] : null,
         this.visibility.hmm ? hmmForecast?.[h.key] : null,
+        this.visibility.marketBeta ? marketBetaForecast?.[h.key] : null,
         this.visibility.ensemble ? ensembleForecast?.[h.key] : null,
       ];
       for (const fc of activeFcs) {
@@ -524,6 +527,7 @@ export class StockForecastChart {
     if (this.visibility.ar1) drawForecastLine(ar1Forecast, '#a855f7', true, 1.4, false);
     if (this.visibility.ema) drawForecastLine(emaForecast, '#f59e0b', true, 1.6, false);
     if (this.visibility.hmm && hmmForecast) drawForecastLine(hmmForecast, '#fb923c', true, 1.7, false);
+    if (this.visibility.marketBeta && marketBetaForecast) drawForecastLine(marketBetaForecast, '#818cf8', true, 1.7, false);
     if (this.visibility.ouGarch && ouGarchForecast) drawForecastLine(ouGarchForecast, '#14b8a6', true, 1.8, false);
     if (this.visibility.orderFlow && orderFlowForecast) drawForecastLine(orderFlowForecast, '#f472b6', true, 1.8, false);
     if (this.visibility.bocpd) drawForecastLine(bocpdForecast, '#60a5fa', false, 2.1, false);
@@ -920,6 +924,7 @@ export class StockForecastChart {
         const flow = orderFlowForecast?.[nearestH.key];
         const oug = ouGarchForecast?.[nearestH.key];
         const hmm = hmmForecast?.[nearestH.key];
+        const mbeta = marketBetaForecast?.[nearestH.key];
         const ema = emaForecast?.[nearestH.key];
         const ar1 = ar1Forecast?.[nearestH.key];
 
@@ -939,6 +944,7 @@ export class StockForecastChart {
             ...(flow ? [['OrderFlow', `$${flow.price.toFixed(2)}`, '#f472b6']] : []),
             ...(oug ? [['OU-GARCH', `$${oug.price.toFixed(2)}`, '#14b8a6']] : []),
             ...(hmm ? [['RegimeHMM', `$${hmm.price.toFixed(2)}`, '#fb923c']] : []),
+            ...(mbeta ? [['MarketBeta', `$${mbeta.price.toFixed(2)}`, '#818cf8']] : []),
             ['EMA+Vol', ema ? `$${ema.price.toFixed(2)}` : '—', '#fbbf24'],
             ['AR(1)', ar1 ? `$${ar1.price.toFixed(2)}` : '—', '#c084fc'],
           ];

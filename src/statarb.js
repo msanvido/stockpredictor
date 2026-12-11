@@ -1,0 +1,279 @@
+/**
+ * Live Statistical Arbitrage, Cointegrated Pairs & Cross-Sectional Dispersion Scanner.
+ * Uses Level 5 quant-trading-math (OLS hedge ratio, log-price spread, OU half-life)
+ * paired with BOCPD spread-break detection as a cointegration stop-loss filter.
+ */
+
+import { fetchIntradayBars } from './data.js';
+import { BOCPDModel } from './bocpd.js';
+import { fitOrnsteinUhlenbeck } from './quantmath.js';
+
+const CACHE_TTL_MS = 60_000;
+const barCache = new Map(); // symbol -> { ts, data }
+
+export async function fetchCachedBars(symbol, customProxy = '', forceRefresh = false) {
+  const sym = symbol.trim().toUpperCase();
+  const cached = barCache.get(sym);
+  if (!forceRefresh && cached && Date.now() - cached.ts < CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const data = await fetchIntradayBars(sym, customProxy);
+  barCache.set(sym, { ts: Date.now(), data });
+  return data;
+}
+
+export function seedBarCache(symbol, data) {
+  if (!symbol || !data?.bars?.length) return;
+  barCache.set(symbol.trim().toUpperCase(), { ts: Date.now(), data });
+}
+
+export const CORE_PAIRS = [
+  { a: 'NVDA', b: 'AMD', sector: 'Semis' },
+  { a: 'AAPL', b: 'MSFT', sector: 'Mega Tech' },
+  { a: 'AMZN', b: 'MSFT', sector: 'Cloud' },
+  { a: 'META', b: 'GOOGL', sector: 'Ads' },
+  { a: 'QQQ', b: 'SPY', sector: 'Index ETF' },
+  { a: 'NVDA', b: 'QQQ', sector: 'ETF Residual' },
+  { a: 'TSLA', b: 'QQQ', sector: 'ETF Residual' },
+  { a: 'META', b: 'QQQ', sector: 'ETF Residual' },
+  { a: 'AAPL', b: 'QQQ', sector: 'ETF Residual' },
+];
+
+export function analyzePair(symA, symB, barsA, barsB, sector = 'Pair') {
+  if (!barsA?.length || !barsB?.length) return null;
+
+  const mapB = new Map();
+  for (const b of barsB) mapB.set(b.time, b);
+
+  const aligned = [];
+  for (const a of barsA) {
+    const b = mapB.get(a.time);
+    if (b && a.close > 0 && b.close > 0) {
+      aligned.push({ time: a.time, a: a.close, b: b.close });
+    }
+  }
+
+  // Use up to latest 240 aligned 5m bars (~2-3 sessions)
+  const slice = aligned.length > 240 ? aligned.slice(-240) : aligned;
+  const n = slice.length;
+  if (n < 40) return null;
+
+  const la = slice.map((p) => Math.log(p.a));
+  const lb = slice.map((p) => Math.log(p.b));
+
+  let ma = 0;
+  let mb = 0;
+  for (let i = 0; i < n; i++) {
+    ma += la[i];
+    mb += lb[i];
+  }
+  ma /= n;
+  mb /= n;
+
+  let cov = 0;
+  let va = 0;
+  let vb = 0;
+  for (let i = 0; i < n; i++) {
+    const da = la[i] - ma;
+    const db = lb[i] - mb;
+    cov += da * db;
+    va += da * da;
+    vb += db * db;
+  }
+  if (va <= 1e-12 || vb <= 1e-12) return null;
+
+  const beta = cov / vb;
+  const corr = cov / Math.sqrt(va * vb);
+  const spread = la.map((v, i) => v - beta * lb[i]);
+
+  // Rolling 120-bar z-score of the spread
+  const zWin = Math.min(120, n);
+  const recentSpread = spread.slice(-zWin);
+  const sm = recentSpread.reduce((x, y) => x + y, 0) / zWin;
+  const ssd = Math.sqrt(recentSpread.reduce((x, v) => x + (v - sm) ** 2, 0) / zWin);
+  const zScore = ssd > 1e-9 ? (spread[n - 1] - sm) / ssd : 0;
+
+  // Level 5: OU Half-Life of the spread
+  const ou = fitOrnsteinUhlenbeck(recentSpread);
+  const halfLifeMin = Number.isFinite(ou.halfLife) ? ou.halfLife * 5 : Infinity;
+
+  // Lag-1 Lead-Lag correlation: Corr(r_B[t-1], r_A[t])
+  const ra = [];
+  const rb = [];
+  for (let i = 1; i < n; i++) {
+    ra.push(la[i] - la[i - 1]);
+    rb.push(lb[i] - lb[i - 1]);
+  }
+  let llNum = 0;
+  let d1 = 0;
+  let d2 = 0;
+  for (let i = 1; i < ra.length; i++) {
+    llNum += rb[i - 1] * ra[i];
+    d1 += rb[i - 1] ** 2;
+    d2 += ra[i] ** 2;
+  }
+  const leadLag = d1 > 1e-12 && d2 > 1e-12 ? llNum / Math.sqrt(d1 * d2) : 0;
+
+  // BOCPD Cointegration-Break check on spread changes (last 90 spread diffs)
+  const dSpread = [];
+  for (let i = Math.max(1, n - 90); i < n; i++) {
+    dSpread.push(spread[i] - spread[i - 1]);
+  }
+  const bocpd = new BOCPDModel({ hazardLambda: 36, volumeAdaptive: false });
+  bocpd.calibratePrior(dSpread.slice(0, Math.min(25, dSpread.length)));
+  let lastState = null;
+  let recentShift = false;
+  for (let i = 0; i < dSpread.length; i++) {
+    lastState = bocpd.update(dSpread[i]);
+    if (lastState.isRegimeShift && i >= dSpread.length - 6) {
+      recentShift = true;
+    }
+  }
+  const cpProb = lastState?.cpProb ?? 0;
+  const breakRisk = recentShift || cpProb > 0.085;
+
+  // Classify signal
+  const absZ = Math.abs(zScore);
+  const goodCoint = corr >= 0.5 && Number.isFinite(halfLifeMin) && halfLifeMin <= 240;
+  let signalType = 'neutral'; // 'long_spread' | 'short_spread' | 'watch' | 'break' | 'neutral'
+  let signalText = 'NEUTRAL';
+  let tradeNote = 'Spread near fair value';
+  let priority = 0;
+
+  if (breakRisk && absZ >= 1.2) {
+    signalType = 'break';
+    signalText = '⚠ SPREAD BREAK';
+    tradeNote = `BOCPD break risk (P=${(cpProb * 100).toFixed(1)}%) — avoid fading`;
+    priority = 2;
+  } else if (goodCoint && absZ >= 1.75) {
+    if (zScore < 0) {
+      signalType = 'long_spread';
+      signalText = `LONG ${symA} / SHORT ${symB}`;
+      tradeNote = `Buy $1 ${symA}, short $${Math.abs(beta).toFixed(2)} ${symB} · Target z→0`;
+    } else {
+      signalType = 'short_spread';
+      signalText = `SHORT ${symA} / LONG ${symB}`;
+      tradeNote = `Short $1 ${symA}, buy $${Math.abs(beta).toFixed(2)} ${symB} · Target z→0`;
+    }
+    priority = 4;
+  } else if (absZ >= 1.15 && corr >= 0.45) {
+    signalType = 'watch';
+    signalText = zScore < 0 ? `WATCH LONG ${symA}` : `WATCH SHORT ${symA}`;
+    tradeNote = `Approaching ${zScore < 0 ? '-2σ' : '+2σ'} threshold (β=${beta.toFixed(2)})`;
+    priority = 3;
+  } else if (Math.abs(leadLag) >= 0.1) {
+    signalType = 'leadlag';
+    signalText = `LEAD ${symB}→${symA}`;
+    tradeNote = `5m lag corr ${(leadLag >= 0 ? '+' : '') + leadLag.toFixed(2)}`;
+    priority = 1;
+  }
+
+  return {
+    symA,
+    symB,
+    sector,
+    priceA: slice[n - 1].a,
+    priceB: slice[n - 1].b,
+    n,
+    corr,
+    beta,
+    zScore,
+    halfLifeMin,
+    leadLag,
+    cpProb,
+    breakRisk,
+    signalType,
+    signalText,
+    tradeNote,
+    priority,
+  };
+}
+
+export function computeBasketDispersion(symbolBarMap) {
+  const entries = [];
+  for (const [sym, bars] of Object.entries(symbolBarMap)) {
+    if (!bars || bars.length < 15) continue;
+    const last = bars[bars.length - 1];
+    const prev60 = bars[Math.max(0, bars.length - 13)]; // ~60m ago
+    const ret60Pct = ((last.close / prev60.close) - 1) * 100;
+
+    // 78-bar VWAP stretch
+    const win = bars.slice(-78);
+    let tpv = 0;
+    let volSum = 0;
+    for (const b of win) {
+      const v = b.volume > 0 ? b.volume : 1;
+      tpv += ((b.high + b.low + b.close) / 3) * v;
+      volSum += v;
+    }
+    const vwap = volSum > 0 ? tpv / volSum : last.close;
+    const vwapStretchPct = ((last.close - vwap) / vwap) * 100;
+
+    entries.push({ sym, price: last.close, ret60Pct, vwapStretchPct });
+  }
+
+  if (entries.length < 2) return null;
+  entries.sort((a, b) => a.ret60Pct - b.ret60Pct);
+  const laggard = entries[0];
+  const leader = entries[entries.length - 1];
+  const spreadPct = leader.ret60Pct - laggard.ret60Pct;
+
+  return {
+    laggard,
+    leader,
+    spreadPct,
+    count: entries.length,
+  };
+}
+
+export async function runStatArbScan(userTickers = [], customProxy = '', forceRefresh = false) {
+  const pairDefs = [...CORE_PAIRS];
+  const seenPairs = new Set(pairDefs.map((p) => `${p.a}/${p.b}`));
+
+  // Also add any custom user ticker paired against QQQ
+  for (const rawSym of userTickers) {
+    const sym = rawSym.trim().toUpperCase();
+    if (!sym || sym === 'QQQ' || sym === 'SPY') continue;
+    const key = `${sym}/QQQ`;
+    if (!seenPairs.has(key)) {
+      seenPairs.add(key);
+      pairDefs.push({ a: sym, b: 'QQQ', sector: 'Watchlist' });
+    }
+  }
+
+  const uniqueSymbols = [...new Set(pairDefs.flatMap((p) => [p.a, p.b]))];
+  const fetched = await Promise.all(
+    uniqueSymbols.map(async (sym) => {
+      try {
+        const data = await fetchCachedBars(sym, customProxy, forceRefresh);
+        return [sym, data.bars];
+      } catch {
+        return [sym, null];
+      }
+    })
+  );
+
+  const symbolBarMap = Object.fromEntries(fetched.filter(([, bars]) => bars && bars.length >= 30));
+
+  const pairs = [];
+  for (const def of pairDefs) {
+    const res = analyzePair(def.a, def.b, symbolBarMap[def.a], symbolBarMap[def.b], def.sector);
+    if (res) pairs.push(res);
+  }
+
+  // Sort by actionable priority first, then |zScore| descending
+  pairs.sort((x, y) => y.priority - x.priority || Math.abs(y.zScore) - Math.abs(x.zScore));
+
+  // Basket dispersion over equities (exclude broad index ETFs for cleaner stock dispersion)
+  const stockOnlyMap = Object.fromEntries(
+    Object.entries(symbolBarMap).filter(([sym]) => sym !== 'SPY' && sym !== 'QQQ')
+  );
+  const dispersion = computeBasketDispersion(stockOnlyMap);
+
+  return {
+    pairs,
+    dispersion,
+    scannedAt: Date.now(),
+    symbolCount: Object.keys(symbolBarMap).length,
+  };
+}
