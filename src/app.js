@@ -112,6 +112,8 @@ class StockPredictorApp {
     this.mode = 'live'; // 'live' | 'replay'
     this.isPlaying = false;
     this.timer = null;
+    this.nextStepAtMs = null;
+    this.countdownTimer = null;
 
     this.bocpd = new BOCPDModel({ hazardLambda: this.hazardLambda, volumeAdaptive: this.volumeAdaptive });
     this.ema = new EMATrendModel(6, 20);
@@ -152,7 +154,58 @@ class StockPredictorApp {
     this.chart = new StockForecastChart(document.getElementById('forecastChart'));
     this.bindUI();
     this.renderTickerPills();
+    this.startCountdownTicker();
     this.loadTicker(this.activeTicker);
+  }
+
+  startCountdownTicker() {
+    if (this.countdownTimer) clearInterval(this.countdownTimer);
+    this.updateCountdownDisplay();
+    this.countdownTimer = setInterval(() => this.updateCountdownDisplay(), 250);
+  }
+
+  updateCountdownDisplay() {
+    const el = document.getElementById('nextEstimateCountdown');
+    if (!el) return;
+
+    const now = Date.now();
+    const fmtMmSs = (ms) => {
+      const totalSec = Math.max(0, Math.ceil(ms / 1000));
+      const mins = Math.floor(totalSec / 60);
+      const secs = totalSec % 60;
+      return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    };
+
+    el.classList.remove('is-live-poll', 'is-muted');
+
+    if (this.mode === 'replay') {
+      if (this.isPlaying && this.nextStepAtMs) {
+        const remMs = Math.max(0, this.nextStepAtMs - now);
+        el.textContent = `Next bar ${(remMs / 1000).toFixed(1)}s`;
+        el.classList.add('is-live-poll');
+      } else if (this.replayQueue.length === 0 && this.allBars.length > 0) {
+        el.textContent = 'At NOW';
+        el.classList.add('is-muted');
+      } else {
+        el.textContent = 'Replay paused';
+        el.classList.add('is-muted');
+      }
+      return;
+    }
+
+    // Live Market mode
+    if (this.isPlaying && this.nextStepAtMs) {
+      const remMs = Math.max(0, this.nextStepAtMs - now);
+      el.textContent = remMs <= 300 ? 'Updating…' : `Next est ${fmtMmSs(remMs)}`;
+      el.classList.add('is-live-poll');
+      return;
+    }
+
+    // Even when Live Poll isn't toggled on, show countdown to next clock-aligned bar close
+    const stepMs = this.errorHorizonKey === '1m' ? 60_000 : 5 * 60_000;
+    const label = this.errorHorizonKey === '1m' ? 'Next 1m bar' : 'Next 5m bar';
+    const remMs = stepMs - (now % stepMs);
+    el.textContent = `${label} ${fmtMmSs(remMs)}`;
   }
 
   bindUI() {
@@ -434,6 +487,7 @@ class StockPredictorApp {
     if (this.lastState) {
       this.renderDashboard(this.lastState, this.lastVolScale, false);
     }
+    this.updateCountdownDisplay();
   }
 
   renderTickerPills() {
@@ -1028,7 +1082,12 @@ class StockPredictorApp {
     this.isPlaying = true;
     this.updatePlayButton();
     const intervalMs = this.mode === 'replay' ? this.replayIntervalMs : 30000;
-    this.timer = setInterval(() => this.stepForward(), intervalMs);
+    this.nextStepAtMs = Date.now() + intervalMs;
+    this.updateCountdownDisplay();
+    this.timer = setInterval(() => {
+      this.nextStepAtMs = Date.now() + intervalMs;
+      this.stepForward();
+    }, intervalMs);
   }
 
   stopTimer() {
@@ -1037,7 +1096,9 @@ class StockPredictorApp {
       this.timer = null;
     }
     this.isPlaying = false;
+    this.nextStepAtMs = null;
     this.updatePlayButton();
+    this.updateCountdownDisplay();
   }
 
   flashPriceCard(isUp) {

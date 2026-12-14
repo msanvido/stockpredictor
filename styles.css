@@ -724,6 +724,35 @@
     font-family: var(--font-mono);
   }
 
+  .countdown-chip {
+    display: inline-flex;
+    align-items: center;
+    padding-block: 2px;
+    padding-inline: 8px;
+    margin-inline-start: 4px;
+    border-radius: var(--radius-pill);
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.34);
+    color: #7dd3fc;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .countdown-chip.is-live-poll {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(52, 211, 153, 0.4);
+    color: #6ee7b7;
+  }
+
+  .countdown-chip.is-muted {
+    background: rgba(148, 163, 184, 0.10);
+    border-color: rgba(148, 163, 184, 0.22);
+    color: var(--text-muted);
+  }
+
   /* Metrics Strip */
   .metrics-strip {
     display: grid;
