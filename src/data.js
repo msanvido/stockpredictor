@@ -4,8 +4,8 @@
  */
 
 const PROXIES = [
-  (url) => `https://corsproxy.io/?${encodeURIComponent(url)}`,
   (url) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
+  (url) => `https://corsproxy.io/?${encodeURIComponent(url)}`,
   (url) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
 ];
 
@@ -129,7 +129,7 @@ export async function fetchIntradayBars(ticker, customProxy = '') {
     try {
       const parsed = await Promise.any(
         PROXIES.map(async (buildUrl) => {
-          const json = await fetchJsonWithTimeout(buildUrl(targetUrl), 2500);
+          const json = await fetchJsonWithTimeout(buildUrl(targetUrl), 4500);
           const result = parseYahooChart(json, symbol);
           if (!result) throw new Error('Invalid Yahoo payload');
           return result;

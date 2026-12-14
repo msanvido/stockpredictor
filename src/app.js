@@ -206,6 +206,7 @@ class StockPredictorApp {
     this.corporateActions = [];
     this.dividendInfo = null;
     this.earningsInfo = null;
+    this.eventsUnavailable = false;
     this.eventsFilter = 'all'; // 'all' | 'news' | 'corp'
     this.manualEventsByTicker = new Map();
     this.companyName = '';
@@ -660,6 +661,7 @@ class StockPredictorApp {
       this.corporateActions = eventsData?.corporateActions || [];
       this.dividendInfo = eventsData?.dividendInfo || null;
       this.earningsInfo = eventsData?.earnings || null;
+      this.eventsUnavailable = Boolean(eventsData?.liveUnavailable);
       this.companyName = eventsData?.companyName || symbol;
       this.earningsDate = eventsData?.earningsDate || null;
       this.daysToEarnings = eventsData?.daysToEarnings ?? null;
@@ -1913,85 +1915,99 @@ class StockPredictorApp {
 
     // Corporate Actions Summary Strip (Earnings · Dividends · Splits/Actions)
     if (corpStrip) {
-      const d = this.daysToEarnings;
-      const isImminent = typeof d === 'number' && d >= -1 && d <= 2;
-      let earnVal = 'Unscheduled';
-      let earnSub = 'No upcoming date reported yet';
-      if (this.earningsDate) {
-        const timingStr = eInfo?.timing ? ` · ${escapeHtml(eInfo.timing)}` : '';
-        const estFlag = eInfo?.isEstimate ? ' (Est)' : '';
-        const dayStr = d === 0 ? 'TODAY' : d === 1 ? 'Tomorrow' : typeof d === 'number' && d > 1 ? `in ${d}d` : '';
-        earnVal = `${escapeHtml(this.earningsDate)}${estFlag}${timingStr}`;
-        const bits = [];
-        if (dayStr) bits.push(dayStr);
-        if (eInfo?.epsForecast) bits.push(`EPS Est ${escapeHtml(eInfo.epsForecast)}`);
-        if (eInfo?.revenueForecast) bits.push(`Rev ${escapeHtml(eInfo.revenueForecast)}`);
-        if (eInfo?.lastSurprise?.surprisePct) {
-          bits.push(`Last Qtr ${escapeHtml(eInfo.lastSurprise.surprisePct)}`);
-        } else if (eInfo?.lastYearEps) {
-          bits.push(`Prior Yr ${escapeHtml(eInfo.lastYearEps)}`);
+      if (this.eventsUnavailable && !this.earningsDate && !this.dividendInfo && !this.corporateActions.length) {
+        if (panelEarn) {
+          panelEarn.textContent = 'Live Proxy Needed';
+          panelEarn.className = 'badge warn';
         }
-        if (isImminent) bits.push('Pre-earnings vol boost active');
-        earnSub = bits.join(' · ') || 'Scheduled report';
-      }
+        corpStrip.innerHTML = `
+          <div class="corp-card is-imminent" style="grid-column: 1 / -1;">
+            <span class="corp-label">Live Events Unavailable on Static Host <span class="badge warn">CORS BLOCKED</span></span>
+            <span class="corp-val">Public CORS proxies blocked Yahoo/Nasdaq requests from this browser</span>
+            <span class="corp-sub">Run <code>python3 server.py</code> locally and open <strong>http://localhost:8080</strong> for full live Yahoo Finance + Nasdaq earnings, dividends, splits &amp; analyst feeds (or enter a custom CORS proxy under Proxy settings).</span>
+          </div>
+        `;
+      } else {
+        const d = this.daysToEarnings;
+        const isImminent = typeof d === 'number' && d >= -1 && d <= 2;
+        let earnVal = 'Unscheduled';
+        let earnSub = 'No upcoming date reported yet';
+        if (this.earningsDate) {
+          const timingStr = eInfo?.timing ? ` · ${escapeHtml(eInfo.timing)}` : '';
+          const estFlag = eInfo?.isEstimate ? ' (Est)' : '';
+          const dayStr = d === 0 ? 'TODAY' : d === 1 ? 'Tomorrow' : typeof d === 'number' && d > 1 ? `in ${d}d` : '';
+          earnVal = `${escapeHtml(this.earningsDate)}${estFlag}${timingStr}`;
+          const bits = [];
+          if (dayStr) bits.push(dayStr);
+          if (eInfo?.epsForecast) bits.push(`EPS Est ${escapeHtml(eInfo.epsForecast)}`);
+          if (eInfo?.revenueForecast) bits.push(`Rev ${escapeHtml(eInfo.revenueForecast)}`);
+          if (eInfo?.lastSurprise?.surprisePct) {
+            bits.push(`Last Qtr ${escapeHtml(eInfo.lastSurprise.surprisePct)}`);
+          } else if (eInfo?.lastYearEps) {
+            bits.push(`Prior Yr ${escapeHtml(eInfo.lastYearEps)}`);
+          }
+          if (isImminent) bits.push('Pre-earnings vol boost active');
+          earnSub = bits.join(' · ') || 'Scheduled report';
+        }
 
-      const div = this.dividendInfo;
-      let divVal = 'No Cash Dividend';
-      let divSub = 'No distributions in last 5 years';
-      if (div && (div.annualized || div.exDividendDate || div.lastAmount)) {
-        const annPart = div.annualized ? `${escapeHtml(div.annualized)}/yr` : '';
-        const yldPart = div.yieldPct ? `${escapeHtml(div.yieldPct)} yield` : '';
-        divVal = [annPart, yldPart].filter(Boolean).join(' · ') || `$${Number(div.lastAmount || 0).toFixed(2)}/sh`;
-        const dbits = [];
-        if (div.exDividendDate) dbits.push(`Ex-Div ${escapeHtml(div.exDividendDate)}`);
-        if (div.lastAmount) dbits.push(`$${Number(div.lastAmount).toFixed(2)}/sh`);
-        if (div.frequency) dbits.push(escapeHtml(div.frequency));
-        if (div.paymentDate) dbits.push(`Pay ${escapeHtml(div.paymentDate)}`);
-        divSub = dbits.join(' · ');
-      }
+        const div = this.dividendInfo;
+        let divVal = 'No Cash Dividend';
+        let divSub = 'No distributions in last 5 years';
+        if (div && (div.annualized || div.exDividendDate || div.lastAmount)) {
+          const annPart = div.annualized ? `${escapeHtml(div.annualized)}/yr` : '';
+          const yldPart = div.yieldPct ? `${escapeHtml(div.yieldPct)} yield` : '';
+          divVal = [annPart, yldPart].filter(Boolean).join(' · ') || `$${Number(div.lastAmount || 0).toFixed(2)}/sh`;
+          const dbits = [];
+          if (div.exDividendDate) dbits.push(`Ex-Div ${escapeHtml(div.exDividendDate)}`);
+          if (div.lastAmount) dbits.push(`$${Number(div.lastAmount).toFixed(2)}/sh`);
+          if (div.frequency) dbits.push(escapeHtml(div.frequency));
+          if (div.paymentDate) dbits.push(`Pay ${escapeHtml(div.paymentDate)}`);
+          divSub = dbits.join(' · ');
+        }
 
-      const splits = this.corporateActions.filter((a) => a.category === 'SPLIT');
-      const capGains = this.corporateActions.filter((a) => a.category === 'CAPGAIN');
-      const analystActs = this.corporateActions.filter((a) => a.category === 'ANALYST');
-      const divCount = this.corporateActions.filter((a) => a.category === 'DIVIDEND').length;
-      let actVal = 'No Recent Splits';
-      let actSub = divCount > 0 ? `${divCount} dividend ex-dates recorded (5y)` : 'No splits or capital gains (5y)';
-      if (splits.length > 0) {
-        const latestSp = splits[0];
-        const spDate = new Date(latestSp.time).toLocaleDateString([], {
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-        });
-        actVal = `${latestSp.upcoming ? 'Upcoming ' : ''}${escapeHtml(latestSp.ratio || '')} Split`;
-        actSub = `${latestSp.upcoming ? 'Exec' : 'Effective'} ${spDate}${analystActs.length ? ` · ${analystActs.length} recent analyst calls` : divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
-      } else if (analystActs.length > 0) {
-        const latestA = analystActs[0];
-        actVal = escapeHtml(latestA.title);
-        actSub = `${analystActs.length} Wall St rating update${analystActs.length === 1 ? '' : 's'} (90d)${divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
-      } else if (capGains.length > 0) {
-        const cg = capGains[0];
-        actVal = `Cap Gain $${Number(cg.amount || 0).toFixed(2)}`;
-        actSub = `${capGains.length} distribution(s) in 5y`;
-      }
+        const splits = this.corporateActions.filter((a) => a.category === 'SPLIT');
+        const capGains = this.corporateActions.filter((a) => a.category === 'CAPGAIN');
+        const analystActs = this.corporateActions.filter((a) => a.category === 'ANALYST');
+        const divCount = this.corporateActions.filter((a) => a.category === 'DIVIDEND').length;
+        let actVal = 'No Recent Splits';
+        let actSub = divCount > 0 ? `${divCount} dividend ex-dates recorded (5y)` : 'No splits or capital gains (5y)';
+        if (splits.length > 0) {
+          const latestSp = splits[0];
+          const spDate = new Date(latestSp.time).toLocaleDateString([], {
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+          });
+          actVal = `${latestSp.upcoming ? 'Upcoming ' : ''}${escapeHtml(latestSp.ratio || '')} Split`;
+          actSub = `${latestSp.upcoming ? 'Exec' : 'Effective'} ${spDate}${analystActs.length ? ` · ${analystActs.length} recent analyst calls` : divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
+        } else if (analystActs.length > 0) {
+          const latestA = analystActs[0];
+          actVal = escapeHtml(latestA.title);
+          actSub = `${analystActs.length} Wall St rating update${analystActs.length === 1 ? '' : 's'} (90d)${divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
+        } else if (capGains.length > 0) {
+          const cg = capGains[0];
+          actVal = `Cap Gain $${Number(cg.amount || 0).toFixed(2)}`;
+          actSub = `${capGains.length} distribution(s) in 5y`;
+        }
 
-      corpStrip.innerHTML = `
-        <div class="corp-card${isImminent ? ' is-imminent' : ''}">
-          <span class="corp-label">Next Earnings ${isImminent ? '<span class="badge warn">LIVE CATALYST</span>' : ''}</span>
-          <span class="corp-val">${earnVal}</span>
-          <span class="corp-sub">${earnSub}</span>
-        </div>
-        <div class="corp-card">
-          <span class="corp-label">Dividends</span>
-          <span class="corp-val">${divVal}</span>
-          <span class="corp-sub">${divSub}</span>
-        </div>
-        <div class="corp-card">
-          <span class="corp-label">Splits &amp; Corp Actions</span>
-          <span class="corp-val">${actVal}</span>
-          <span class="corp-sub">${actSub}</span>
-        </div>
-      `;
+        corpStrip.innerHTML = `
+          <div class="corp-card${isImminent ? ' is-imminent' : ''}">
+            <span class="corp-label">Next Earnings ${isImminent ? '<span class="badge warn">LIVE CATALYST</span>' : ''}</span>
+            <span class="corp-val">${earnVal}</span>
+            <span class="corp-sub">${earnSub}</span>
+          </div>
+          <div class="corp-card">
+            <span class="corp-label">Dividends</span>
+            <span class="corp-val">${divVal}</span>
+            <span class="corp-sub">${divSub}</span>
+          </div>
+          <div class="corp-card">
+            <span class="corp-label">Splits &amp; Corp Actions</span>
+            <span class="corp-val">${actVal}</span>
+            <span class="corp-sub">${actSub}</span>
+          </div>
+        `;
+      }
     }
 
     // Active causal event pulse summary
@@ -2019,34 +2035,39 @@ class StockPredictorApp {
 
     // Build filtered feed list
     if (!listEl) return;
-    let displayItems = [];
-    if (this.eventsFilter === 'corp') {
-      displayItems = [...this.corporateActions];
-      // Prepend imminent/scheduled earnings card into corp actions list
-      if (this.earningsDate) {
-        const eMs = this.earningsInfo?.isoDate
-          ? Date.parse(`${this.earningsInfo.isoDate}T16:00:00Z`)
-          : Date.parse(this.earningsDate);
-        displayItems.unshift({
+    const earningsEventRow = this.earningsDate
+      ? {
           id: 'scheduled-earnings',
-          time: Number.isFinite(eMs) ? eMs : refTimeMs,
+          time: this.earningsInfo?.isoDate
+            ? Date.parse(`${this.earningsInfo.isoDate}T16:00:00Z`)
+            : Date.parse(this.earningsDate) || refTimeMs,
           displayDate: this.earningsDate,
-          title: `${this.activeTicker} Earnings Release${this.earningsInfo?.timing ? ` (${this.earningsInfo.timing})` : ''}${this.earningsInfo?.epsForecast ? ` · EPS Est ${this.earningsInfo.epsForecast}` : ''}`,
+          title: `${this.activeTicker} Earnings Release${this.earningsInfo?.timing ? ` (${this.earningsInfo.timing})` : ''}${this.earningsInfo?.epsForecast ? ` · EPS Est ${this.earningsInfo.epsForecast}` : ''}${this.earningsInfo?.revenueForecast ? ` · Rev ${this.earningsInfo.revenueForecast}` : ''}`,
           publisher: this.earningsInfo?.source || 'Earnings Schedule',
           category: 'EARNINGS',
           impact: 0.95,
           sentiment: 0,
           isCorpAction: true,
           upcoming: (this.daysToEarnings ?? 1) >= 0,
-        });
-      }
+        }
+      : null;
+
+    let displayItems = [];
+    if (this.eventsFilter === 'corp') {
+      displayItems = [...this.corporateActions];
+      if (earningsEventRow) displayItems.unshift(earningsEventRow);
     } else if (this.eventsFilter === 'news') {
       displayItems = allEvents.filter((ev) => !ev.isCorpAction);
     } else {
-      // 'all': merge active/manual/news events + top 4 corporate actions (deduped by id)
+      // 'all': pin scheduled Earnings at the very top so it is never buried under headlines,
+      // followed by simulated/live headlines and top corporate actions
       const seen = new Set(allEvents.map((e) => e.id));
       const extraCorp = this.corporateActions.filter((a) => !seen.has(a.id)).slice(0, 4);
-      displayItems = [...allEvents, ...extraCorp];
+      displayItems = [
+        ...(earningsEventRow ? [earningsEventRow] : []),
+        ...allEvents,
+        ...extraCorp,
+      ];
     }
 
     if (countNote) {
@@ -2268,85 +2289,99 @@ class StockPredictorApp {
 
     // Corporate Actions Summary Strip (Earnings · Dividends · Splits/Actions)
     if (corpStrip) {
-      const d = this.daysToEarnings;
-      const isImminent = typeof d === 'number' && d >= -1 && d <= 2;
-      let earnVal = 'Unscheduled';
-      let earnSub = 'No upcoming date reported yet';
-      if (this.earningsDate) {
-        const timingStr = eInfo?.timing ? ` · ${escapeHtml(eInfo.timing)}` : '';
-        const estFlag = eInfo?.isEstimate ? ' (Est)' : '';
-        const dayStr = d === 0 ? 'TODAY' : d === 1 ? 'Tomorrow' : typeof d === 'number' && d > 1 ? `in ${d}d` : '';
-        earnVal = `${escapeHtml(this.earningsDate)}${estFlag}${timingStr}`;
-        const bits = [];
-        if (dayStr) bits.push(dayStr);
-        if (eInfo?.epsForecast) bits.push(`EPS Est ${escapeHtml(eInfo.epsForecast)}`);
-        if (eInfo?.revenueForecast) bits.push(`Rev ${escapeHtml(eInfo.revenueForecast)}`);
-        if (eInfo?.lastSurprise?.surprisePct) {
-          bits.push(`Last Qtr ${escapeHtml(eInfo.lastSurprise.surprisePct)}`);
-        } else if (eInfo?.lastYearEps) {
-          bits.push(`Prior Yr ${escapeHtml(eInfo.lastYearEps)}`);
+      if (this.eventsUnavailable && !this.earningsDate && !this.dividendInfo && !this.corporateActions.length) {
+        if (panelEarn) {
+          panelEarn.textContent = 'Live Proxy Needed';
+          panelEarn.className = 'badge warn';
         }
-        if (isImminent) bits.push('Pre-earnings vol boost active');
-        earnSub = bits.join(' · ') || 'Scheduled report';
-      }
+        corpStrip.innerHTML = `
+          <div class="corp-card is-imminent" style="grid-column: 1 / -1;">
+            <span class="corp-label">Live Events Unavailable on Static Host <span class="badge warn">CORS BLOCKED</span></span>
+            <span class="corp-val">Public CORS proxies blocked Yahoo/Nasdaq requests from this browser</span>
+            <span class="corp-sub">Run <code>python3 server.py</code> locally and open <strong>http://localhost:8080</strong> for full live Yahoo Finance + Nasdaq earnings, dividends, splits &amp; analyst feeds (or enter a custom CORS proxy under Proxy settings).</span>
+          </div>
+        `;
+      } else {
+        const d = this.daysToEarnings;
+        const isImminent = typeof d === 'number' && d >= -1 && d <= 2;
+        let earnVal = 'Unscheduled';
+        let earnSub = 'No upcoming date reported yet';
+        if (this.earningsDate) {
+          const timingStr = eInfo?.timing ? ` · ${escapeHtml(eInfo.timing)}` : '';
+          const estFlag = eInfo?.isEstimate ? ' (Est)' : '';
+          const dayStr = d === 0 ? 'TODAY' : d === 1 ? 'Tomorrow' : typeof d === 'number' && d > 1 ? `in ${d}d` : '';
+          earnVal = `${escapeHtml(this.earningsDate)}${estFlag}${timingStr}`;
+          const bits = [];
+          if (dayStr) bits.push(dayStr);
+          if (eInfo?.epsForecast) bits.push(`EPS Est ${escapeHtml(eInfo.epsForecast)}`);
+          if (eInfo?.revenueForecast) bits.push(`Rev ${escapeHtml(eInfo.revenueForecast)}`);
+          if (eInfo?.lastSurprise?.surprisePct) {
+            bits.push(`Last Qtr ${escapeHtml(eInfo.lastSurprise.surprisePct)}`);
+          } else if (eInfo?.lastYearEps) {
+            bits.push(`Prior Yr ${escapeHtml(eInfo.lastYearEps)}`);
+          }
+          if (isImminent) bits.push('Pre-earnings vol boost active');
+          earnSub = bits.join(' · ') || 'Scheduled report';
+        }
 
-      const div = this.dividendInfo;
-      let divVal = 'No Cash Dividend';
-      let divSub = 'No distributions in last 5 years';
-      if (div && (div.annualized || div.exDividendDate || div.lastAmount)) {
-        const annPart = div.annualized ? `${escapeHtml(div.annualized)}/yr` : '';
-        const yldPart = div.yieldPct ? `${escapeHtml(div.yieldPct)} yield` : '';
-        divVal = [annPart, yldPart].filter(Boolean).join(' · ') || `$${Number(div.lastAmount || 0).toFixed(2)}/sh`;
-        const dbits = [];
-        if (div.exDividendDate) dbits.push(`Ex-Div ${escapeHtml(div.exDividendDate)}`);
-        if (div.lastAmount) dbits.push(`$${Number(div.lastAmount).toFixed(2)}/sh`);
-        if (div.frequency) dbits.push(escapeHtml(div.frequency));
-        if (div.paymentDate) dbits.push(`Pay ${escapeHtml(div.paymentDate)}`);
-        divSub = dbits.join(' · ');
-      }
+        const div = this.dividendInfo;
+        let divVal = 'No Cash Dividend';
+        let divSub = 'No distributions in last 5 years';
+        if (div && (div.annualized || div.exDividendDate || div.lastAmount)) {
+          const annPart = div.annualized ? `${escapeHtml(div.annualized)}/yr` : '';
+          const yldPart = div.yieldPct ? `${escapeHtml(div.yieldPct)} yield` : '';
+          divVal = [annPart, yldPart].filter(Boolean).join(' · ') || `$${Number(div.lastAmount || 0).toFixed(2)}/sh`;
+          const dbits = [];
+          if (div.exDividendDate) dbits.push(`Ex-Div ${escapeHtml(div.exDividendDate)}`);
+          if (div.lastAmount) dbits.push(`$${Number(div.lastAmount).toFixed(2)}/sh`);
+          if (div.frequency) dbits.push(escapeHtml(div.frequency));
+          if (div.paymentDate) dbits.push(`Pay ${escapeHtml(div.paymentDate)}`);
+          divSub = dbits.join(' · ');
+        }
 
-      const splits = this.corporateActions.filter((a) => a.category === 'SPLIT');
-      const capGains = this.corporateActions.filter((a) => a.category === 'CAPGAIN');
-      const analystActs = this.corporateActions.filter((a) => a.category === 'ANALYST');
-      const divCount = this.corporateActions.filter((a) => a.category === 'DIVIDEND').length;
-      let actVal = 'No Recent Splits';
-      let actSub = divCount > 0 ? `${divCount} dividend ex-dates recorded (5y)` : 'No splits or capital gains (5y)';
-      if (splits.length > 0) {
-        const latestSp = splits[0];
-        const spDate = new Date(latestSp.time).toLocaleDateString([], {
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-        });
-        actVal = `${latestSp.upcoming ? 'Upcoming ' : ''}${escapeHtml(latestSp.ratio || '')} Split`;
-        actSub = `${latestSp.upcoming ? 'Exec' : 'Effective'} ${spDate}${analystActs.length ? ` · ${analystActs.length} recent analyst calls` : divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
-      } else if (analystActs.length > 0) {
-        const latestA = analystActs[0];
-        actVal = escapeHtml(latestA.title);
-        actSub = `${analystActs.length} Wall St rating update${analystActs.length === 1 ? '' : 's'} (90d)${divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
-      } else if (capGains.length > 0) {
-        const cg = capGains[0];
-        actVal = `Cap Gain $${Number(cg.amount || 0).toFixed(2)}`;
-        actSub = `${capGains.length} distribution(s) in 5y`;
-      }
+        const splits = this.corporateActions.filter((a) => a.category === 'SPLIT');
+        const capGains = this.corporateActions.filter((a) => a.category === 'CAPGAIN');
+        const analystActs = this.corporateActions.filter((a) => a.category === 'ANALYST');
+        const divCount = this.corporateActions.filter((a) => a.category === 'DIVIDEND').length;
+        let actVal = 'No Recent Splits';
+        let actSub = divCount > 0 ? `${divCount} dividend ex-dates recorded (5y)` : 'No splits or capital gains (5y)';
+        if (splits.length > 0) {
+          const latestSp = splits[0];
+          const spDate = new Date(latestSp.time).toLocaleDateString([], {
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+          });
+          actVal = `${latestSp.upcoming ? 'Upcoming ' : ''}${escapeHtml(latestSp.ratio || '')} Split`;
+          actSub = `${latestSp.upcoming ? 'Exec' : 'Effective'} ${spDate}${analystActs.length ? ` · ${analystActs.length} recent analyst calls` : divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
+        } else if (analystActs.length > 0) {
+          const latestA = analystActs[0];
+          actVal = escapeHtml(latestA.title);
+          actSub = `${analystActs.length} Wall St rating update${analystActs.length === 1 ? '' : 's'} (90d)${divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
+        } else if (capGains.length > 0) {
+          const cg = capGains[0];
+          actVal = `Cap Gain $${Number(cg.amount || 0).toFixed(2)}`;
+          actSub = `${capGains.length} distribution(s) in 5y`;
+        }
 
-      corpStrip.innerHTML = `
-        <div class="corp-card${isImminent ? ' is-imminent' : ''}">
-          <span class="corp-label">Next Earnings ${isImminent ? '<span class="badge warn">LIVE CATALYST</span>' : ''}</span>
-          <span class="corp-val">${earnVal}</span>
-          <span class="corp-sub">${earnSub}</span>
-        </div>
-        <div class="corp-card">
-          <span class="corp-label">Dividends</span>
-          <span class="corp-val">${divVal}</span>
-          <span class="corp-sub">${divSub}</span>
-        </div>
-        <div class="corp-card">
-          <span class="corp-label">Splits &amp; Corp Actions</span>
-          <span class="corp-val">${actVal}</span>
-          <span class="corp-sub">${actSub}</span>
-        </div>
-      `;
+        corpStrip.innerHTML = `
+          <div class="corp-card${isImminent ? ' is-imminent' : ''}">
+            <span class="corp-label">Next Earnings ${isImminent ? '<span class="badge warn">LIVE CATALYST</span>' : ''}</span>
+            <span class="corp-val">${earnVal}</span>
+            <span class="corp-sub">${earnSub}</span>
+          </div>
+          <div class="corp-card">
+            <span class="corp-label">Dividends</span>
+            <span class="corp-val">${divVal}</span>
+            <span class="corp-sub">${divSub}</span>
+          </div>
+          <div class="corp-card">
+            <span class="corp-label">Splits &amp; Corp Actions</span>
+            <span class="corp-val">${actVal}</span>
+            <span class="corp-sub">${actSub}</span>
+          </div>
+        `;
+      }
     }
 
     // Active causal event pulse summary
@@ -2374,34 +2409,39 @@ class StockPredictorApp {
 
     // Build filtered feed list
     if (!listEl) return;
-    let displayItems = [];
-    if (this.eventsFilter === 'corp') {
-      displayItems = [...this.corporateActions];
-      // Prepend imminent/scheduled earnings card into corp actions list
-      if (this.earningsDate) {
-        const eMs = this.earningsInfo?.isoDate
-          ? Date.parse(`${this.earningsInfo.isoDate}T16:00:00Z`)
-          : Date.parse(this.earningsDate);
-        displayItems.unshift({
+    const earningsEventRow = this.earningsDate
+      ? {
           id: 'scheduled-earnings',
-          time: Number.isFinite(eMs) ? eMs : refTimeMs,
+          time: this.earningsInfo?.isoDate
+            ? Date.parse(`${this.earningsInfo.isoDate}T16:00:00Z`)
+            : Date.parse(this.earningsDate) || refTimeMs,
           displayDate: this.earningsDate,
-          title: `${this.activeTicker} Earnings Release${this.earningsInfo?.timing ? ` (${this.earningsInfo.timing})` : ''}${this.earningsInfo?.epsForecast ? ` · EPS Est ${this.earningsInfo.epsForecast}` : ''}`,
+          title: `${this.activeTicker} Earnings Release${this.earningsInfo?.timing ? ` (${this.earningsInfo.timing})` : ''}${this.earningsInfo?.epsForecast ? ` · EPS Est ${this.earningsInfo.epsForecast}` : ''}${this.earningsInfo?.revenueForecast ? ` · Rev ${this.earningsInfo.revenueForecast}` : ''}`,
           publisher: this.earningsInfo?.source || 'Earnings Schedule',
           category: 'EARNINGS',
           impact: 0.95,
           sentiment: 0,
           isCorpAction: true,
           upcoming: (this.daysToEarnings ?? 1) >= 0,
-        });
-      }
+        }
+      : null;
+
+    let displayItems = [];
+    if (this.eventsFilter === 'corp') {
+      displayItems = [...this.corporateActions];
+      if (earningsEventRow) displayItems.unshift(earningsEventRow);
     } else if (this.eventsFilter === 'news') {
       displayItems = allEvents.filter((ev) => !ev.isCorpAction);
     } else {
-      // 'all': merge active/manual/news events + top 4 corporate actions (deduped by id)
+      // 'all': pin scheduled Earnings at the very top so it is never buried under headlines,
+      // followed by simulated/live headlines and top corporate actions
       const seen = new Set(allEvents.map((e) => e.id));
       const extraCorp = this.corporateActions.filter((a) => !seen.has(a.id)).slice(0, 4);
-      displayItems = [...allEvents, ...extraCorp];
+      displayItems = [
+        ...(earningsEventRow ? [earningsEventRow] : []),
+        ...allEvents,
+        ...extraCorp,
+      ];
     }
 
     if (countNote) {

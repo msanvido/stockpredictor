@@ -267,15 +267,24 @@ export async function fetchTickerEvents(symbol, customProxy = '') {
   }
 
   // Fallback for static hosting (GitHub Pages): race custom proxy + public CORS proxies
+  let liveUnavailable = false;
   if (!payload) {
     const proxies = [
-      ...(customProxy.trim() ? [(u) => `${customProxy.trim()}${encodeURIComponent(u)}`] : []),
-      (u) => `https://corsproxy.io/?url=${encodeURIComponent(u)}`,
-      (u) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`,
+      ...(customProxy.trim()
+        ? [async (u) => fetchJson(`${customProxy.trim()}${encodeURIComponent(u)}`, 5000)]
+        : []),
+      async (u) => fetchJson(`https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`, 5500),
+      async (u) => {
+        const w = await fetchJson(`https://api.allorigins.win/get?url=${encodeURIComponent(u)}`, 5500);
+        if (!w || !w.contents) throw new Error('Empty allorigins wrapper');
+        return JSON.parse(w.contents);
+      },
+      async (u) => fetchJson(`https://corsproxy.io/?url=${encodeURIComponent(u)}`, 4000),
+      async (u) => fetchJson(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`, 4000),
     ];
-    const fetchViaProxies = async (targetUrl, timeoutMs = 4000) => {
+    const fetchViaProxies = async (targetUrl) => {
       try {
-        return await Promise.any(proxies.map((mk) => fetchJson(mk(targetUrl), timeoutMs)));
+        return await Promise.any(proxies.map((fn) => fn(targetUrl)));
       } catch {
         return null;
       }
@@ -288,6 +297,10 @@ export async function fetchTickerEvents(symbol, customProxy = '') {
       fetchViaProxies(`https://api.nasdaq.com/api/calendar/earnings?date=${todayEtIso}`),
       fetchViaProxies(`https://api.nasdaq.com/api/analyst/${encodeURIComponent(sym)}/earnings-date`),
     ]);
+
+    if (!searchRaw && !corpRaw && !earnCalRaw && !anaRaw) {
+      liveUnavailable = true;
+    }
 
     if (searchRaw || corpRaw || earnCalRaw || anaRaw) {
       const calRows = earnCalRaw?.data?.rows || [];
@@ -410,8 +423,11 @@ export async function fetchTickerEvents(symbol, customProxy = '') {
     dividendInfo,
     corporateActions,
     events,
+    liveUnavailable,
     fetchedAt: Date.now(),
   };
-  eventsCache.set(sym, { ts: Date.now(), data: result });
+  if (!liveUnavailable) {
+    eventsCache.set(sym, { ts: Date.now(), data: result });
+  }
   return result;
 }
