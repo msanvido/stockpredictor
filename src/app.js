@@ -1,4 +1,4 @@
-import { BOCPDModel } from './bocpd.js?v=20261214f';
+import { BOCPDModel } from './bocpd.js?v=20261214g';
 import {
   EMATrendModel,
   AR1MeanReversionModel,
@@ -11,7 +11,7 @@ import {
   evaluateDirectionalOutcome,
   enrichModelQuantiles,
   buildEnsembleForecast,
-} from './models.js?v=20261214f';
+} from './models.js?v=20261214g';
 import {
   sharpeRatio,
   sharpeTStat,
@@ -26,11 +26,11 @@ import {
   brierScore,
   forecastSkillScore,
   informationRatio,
-} from './quantmath.js?v=20261214f';
-import { fetchIntradayBars } from './data.js?v=20261214f';
-import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261214f';
-import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261214f';
-import { StockForecastChart } from './chart.js?v=20261214f';
+} from './quantmath.js?v=20261214g';
+import { fetchIntradayBars, fetchOneMinuteBars } from './data.js?v=20261214g';
+import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261214g';
+import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261214g';
+import { StockForecastChart } from './chart.js?v=20261214g';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -40,13 +40,13 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-const HORIZON_KEYS = ['5m', '15m', '30m', '60m', 'eod'];
+const HORIZON_KEYS = ['1m', '5m', '15m', '30m', '60m'];
 const HORIZON_LABELS = {
+  '1m': '+1m',
   '5m': '+5m',
   '15m': '+15m',
   '30m': '+30m',
   '60m': '+60m',
-  eod: 'EOD',
 };
 const DEFAULT_TICKERS = ['TSLA', 'META', 'NVDA', 'AAPL', 'MSFT', 'SPY'];
 const TICKERS_STORAGE_KEY = 'bocpd_tickers_v1';
@@ -70,95 +70,13 @@ function saveTickers(list) {
   } catch {}
 }
 
-const ET_FORMATTER = new Intl.DateTimeFormat('en-US', {
-  timeZone: 'America/New_York',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  weekday: 'short',
-  hour12: false,
-});
-
-function getEtParts(ms) {
-  const parts = Object.fromEntries(
-    ET_FORMATTER.formatToParts(new Date(ms)).map((p) => [p.type, p.value])
-  );
-  return {
-    year: Number(parts.year),
-    month: Number(parts.month),
-    day: Number(parts.day),
-    hour: Number(parts.hour) % 24,
-    minute: Number(parts.minute),
-    weekday: parts.weekday,
-  };
-}
-
-function getEodInfo(barTimeMs) {
-  const et = getEtParts(barTimeMs);
-  const minsOfDay = et.hour * 60 + et.minute;
-  // Final regular-session 5m bar timestamp is 15:55 ET (closes at 16:00 ET)
-  const closeBarMins = 15 * 60 + 55;
-
-  if (minsOfDay < closeBarMins) {
-    const remainingMins = closeBarMins - minsOfDay;
-    const steps = Math.min(78, Math.max(1, Math.round(remainingMins / 5)));
-    const targetTime = barTimeMs + remainingMins * 60 * 1000;
-    const toBellMins = remainingMins + 5;
-    const hrs = Math.floor(toBellMins / 60);
-    const remM = toBellMins % 60;
-    const subLabel = hrs > 0 ? `${hrs}h ${remM}m left` : `${remM}m left`;
-    return {
-      key: 'eod',
-      steps,
-      label: 'EOD',
-      cardLabel: 'EOD · 4PM ET',
-      subLabel,
-      targetTime,
-      isNextDay: false,
-    };
-  }
-
-  // After regular close: target next weekday 15:55 ET closing bar (~1 full session = 78 bars)
-  let probe = barTimeMs + 16 * 60 * 60 * 1000;
-  for (let d = 0; d < 5; d++) {
-    const pEt = getEtParts(probe);
-    if (pEt.weekday !== 'Sat' && pEt.weekday !== 'Sun') {
-      const pMins = pEt.hour * 60 + pEt.minute;
-      const targetTime = probe + (closeBarMins - pMins) * 60 * 1000;
-      return {
-        key: 'eod',
-        steps: 78,
-        label: 'EOD',
-        cardLabel: 'NEXT EOD',
-        subLabel: 'Next 4PM ET',
-        targetTime,
-        isNextDay: true,
-      };
-    }
-    probe += 24 * 60 * 60 * 1000;
-  }
-
-  return {
-    key: 'eod',
-    steps: 78,
-    label: 'EOD',
-    cardLabel: 'EOD',
-    subLabel: '4PM ET',
-    targetTime: barTimeMs + 78 * 5 * 60 * 1000,
-    isNextDay: true,
-  };
-}
-
 function buildHorizonSpecs(barTimeMs) {
-  const eod = getEodInfo(barTimeMs);
   return [
+    { key: '1m', steps: 0.2, label: '+1m', cardLabel: '+1 MIN', subLabel: 'Next 1m bar', targetTime: barTimeMs + 60 * 1000 },
     { key: '5m', steps: 1, label: '+5m', cardLabel: '+5 MIN', subLabel: 'Next 5m bar', targetTime: barTimeMs + 5 * 60 * 1000 },
     { key: '15m', steps: 3, label: '+15m', cardLabel: '+15 MIN', subLabel: '3 bars', targetTime: barTimeMs + 15 * 60 * 1000 },
     { key: '30m', steps: 6, label: '+30m', cardLabel: '+30 MIN', subLabel: '6 bars', targetTime: barTimeMs + 30 * 60 * 1000 },
     { key: '60m', steps: 12, label: '+60m', cardLabel: '+60 MIN', subLabel: '12 bars', targetTime: barTimeMs + 60 * 60 * 1000 },
-    eod,
   ];
 }
 
@@ -184,11 +102,12 @@ class StockPredictorApp {
     this.volumeAdaptive = true;
     this.replayIntervalMs = 1200;
     this.errorHorizonKey = '15m'; // default +15m for historical error overlay & sub-chart
-    this.ledgerHorizonFilter = 'all'; // 'all' | '5m' | '15m' | '30m' | '60m' | 'eod'
+    this.ledgerHorizonFilter = 'all'; // 'all' | '1m' | '5m' | '15m' | '30m' | '60m'
     this.ledgerModelFilter = 'Ensemble'; // 'Ensemble' | 'BOCPD' | 'OrderFlow' | ... | 'all'
     this.sideFilter = 'both'; // 'both' | 'long' | 'short'
     this.allBars = [];
     this.visibleBars = [];
+    this.oneMinCloseByTime = new Map();
     this.replayQueue = [];
     this.mode = 'live'; // 'live' | 'replay'
     this.isPlaying = false;
@@ -660,9 +579,10 @@ class StockPredictorApp {
       const benchSym = symbol === 'QQQ' ? 'SPY' : 'QQQ';
       this.benchSymbol = benchSym;
 
-      const [data, benchData, eventsData] = await Promise.all([
+      const [data, benchData, oneMinBars, eventsData] = await Promise.all([
         fetchIntradayBars(symbol, customProxy),
         fetchCachedBars(benchSym, customProxy).catch(() => null),
+        fetchOneMinuteBars(symbol, customProxy).catch(() => null),
         fetchTickerEvents(symbol, customProxy).catch(() => null),
       ]);
       if (seq !== this.loadSeq) return; // ignore stale fetch from an earlier ticker click
@@ -672,6 +592,7 @@ class StockPredictorApp {
       this.dataSource = data.source || '';
       this.benchBars = benchData?.bars || [];
       this.benchByTime = new Map(this.benchBars.map((b) => [b.time, b]));
+      this.oneMinCloseByTime = new Map((oneMinBars || []).map((b) => [b.time, b.close]));
       this.tickerEvents = eventsData?.events || [];
       this.corporateActions = eventsData?.corporateActions || [];
       this.dividendInfo = eventsData?.dividendInfo || null;
@@ -903,8 +824,8 @@ class StockPredictorApp {
           horizonKey: h.key,
           horizonLabel: h.label,
           horizonSteps: h.steps,
-          horizonMin: h.steps * 5,
-          targetIdx: barIdx + h.steps,
+          horizonMin: Math.round(h.steps * 5),
+          targetIdx: barIdx + Math.max(1, Math.round(h.steps)),
           targetTime: h.targetTime,
           resolvedIdx: null,
           actualTime: null,
@@ -943,15 +864,39 @@ class StockPredictorApp {
           p.expired = true;
           continue;
         }
+
+        let resolvedPrice = bar.close;
+        let resolvedTime = bar.time;
+
+        // Exact 1-minute scoring for +1m predictions using real Yahoo 1m bars (strictly <= bar.time)
+        if (p.horizonKey === '1m') {
+          if (this.oneMinCloseByTime.size > 0) {
+            const targetMin = Math.round(p.targetTime / 60_000) * 60_000;
+            const exactClose =
+              this.oneMinCloseByTime.get(targetMin) ??
+              (targetMin + 60_000 <= bar.time ? this.oneMinCloseByTime.get(targetMin + 60_000) : undefined);
+            if (!Number.isFinite(exactClose)) {
+              p.expired = true;
+              continue;
+            }
+            resolvedPrice = exactClose;
+            resolvedTime = this.oneMinCloseByTime.has(targetMin) ? targetMin : targetMin + 60_000;
+          } else {
+            // Offline synthetic fallback only: no 1m feed available
+            p.expired = true;
+            continue;
+          }
+        }
+
         p.resolvedIdx = barIdx;
-        p.actualTime = bar.time;
-        p.actualPrice = bar.close;
-        const outcome = evaluateDirectionalOutcome(p.originPrice, p.predPrice, bar.close);
+        p.actualTime = resolvedTime;
+        p.actualPrice = resolvedPrice;
+        const outcome = evaluateDirectionalOutcome(p.originPrice, p.predPrice, resolvedPrice);
         p.outcome = outcome;
         p.correct = outcome.correct;
 
         // Proper Scoring Rules: P10/P50/P90 Pinball Loss & Brier Score vs. No-Skill Baseline
-        const actRetPct = ((bar.close / p.originPrice) - 1) * 100;
+        const actRetPct = ((resolvedPrice / p.originPrice) - 1) * 100;
         const p10Pct = ((p.p10Price / p.originPrice) - 1) * 100;
         const p50Pct = ((p.p50Price / p.originPrice) - 1) * 100;
         const p90Pct = ((p.p90Price / p.originPrice) - 1) * 100;
@@ -961,7 +906,8 @@ class StockPredictorApp {
 
         // Idiosyncratic (Factor-Neutral) Directional Edge net of benchmark beta (QQQ/SPY)
         if (p.benchOriginClose && benchActualClose && p.benchOriginClose > 0) {
-          const benchRetPct = ((benchActualClose / p.benchOriginClose) - 1) * 100;
+          const benchScale = p.horizonKey === '1m' ? 0.2 : 1.0;
+          const benchRetPct = ((benchActualClose / p.benchOriginClose) - 1) * 100 * benchScale;
           const idioRetPct = actRetPct - (p.stockBeta || 1.0) * benchRetPct;
           const dirSign = p.predDir === 'UP' ? 1 : -1;
           p.idioEdgePct = dirSign * idioRetPct;
@@ -1111,7 +1057,6 @@ class StockPredictorApp {
     if (!lastBar || !latestState) return;
 
     const specs = buildHorizonSpecs(lastBar.time);
-    const eodSpec = specs.find((h) => h.key === 'eod');
     const bocpdFc = enrichModelQuantiles(lastBar.close, this.bocpd.forecast(lastBar.close, specs), latestState.predStd);
     const emaFc = enrichModelQuantiles(lastBar.close, this.ema.forecast(lastBar.close, specs, volScale, this.volumeAdaptive), latestState.predStd);
     const ar1Fc = enrichModelQuantiles(lastBar.close, this.ar1.forecast(lastBar.close, specs), latestState.predStd);
@@ -1271,7 +1216,7 @@ class StockPredictorApp {
       volBadge.className = 'badge up';
     }
 
-    // Forecast cards (+5m, +15m, +30m, +60m, EOD)
+    // Forecast cards (+1m, +5m, +15m, +30m, +60m)
     const cardsEl = document.getElementById('horizonCards');
     cardsEl.innerHTML = '';
     for (const h of specs) {
@@ -1323,10 +1268,9 @@ class StockPredictorApp {
       card.setAttribute('role', 'button');
       card.setAttribute('aria-pressed', String(isSelected));
       card.title = `Click to inspect ${h.label} historical errors on chart`;
-      const titleSuffix = h.key === 'eod' ? ` <span class="muted">(${h.subLabel})</span>` : '';
       card.innerHTML = `
         <div class="hc-top">
-          <span class="hc-time">${h.cardLabel}${titleSuffix}</span>
+          <span class="hc-time">${h.cardLabel}</span>
           <span class="badge ${dirClass}">${arrow} ${ens.expectedPct >= 0 ? '+' : ''}${ens.expectedPct.toFixed(2)}%</span>
         </div>
         <div class="hc-price">$${ens.price.toFixed(2)}</div>
@@ -1360,7 +1304,6 @@ class StockPredictorApp {
     }
 
     // Historical directional errors for selected horizon & side filter (Ensemble)
-    const isEodHorizon = this.errorHorizonKey === 'eod';
     const allHorizonErrors = [];
     const filteredErrors = [];
     const horizonScoredMarkers = [];
@@ -1368,8 +1311,7 @@ class StockPredictorApp {
     for (const p of this.predictions) {
       if (p.model === 'Ensemble' && p.horizonKey === this.errorHorizonKey && p.outcome) {
         const o = p.outcome;
-        // For EOD, many origin bars share the same 4pm close, so plot each call at its origin bar
-        const plotIdx = isEodHorizon ? p.originIdx : (p.resolvedIdx ?? p.targetIdx);
+        const plotIdx = p.resolvedIdx ?? p.targetIdx;
         const entry = {
           barIdx: plotIdx,
           originIdx: p.originIdx,
@@ -1407,19 +1349,9 @@ class StockPredictorApp {
       }
     }
 
-    // Default visible window is 78 bars (~1 trading day). When inspecting EOD mid-session
-    // before today's 4PM ET close, widen the chart window to include the prior session's scored EOD bars.
-    let visibleHistory = 78;
-    let startIdx = Math.max(0, this.visibleBars.length - visibleHistory);
-    if (isEodHorizon && allHorizonErrors.length > 0) {
-      const hasInWindow = allHorizonErrors.some((e) => e.barIdx >= startIdx);
-      if (!hasInWindow) {
-        const latestEodBarIdx = allHorizonErrors[allHorizonErrors.length - 1].barIdx;
-        const needed = Math.min(this.visibleBars.length, Math.max(160, this.visibleBars.length - latestEodBarIdx + 40));
-        visibleHistory = needed;
-        startIdx = Math.max(0, this.visibleBars.length - visibleHistory);
-      }
-    }
+    // Default visible window is 78 bars (~1 trading day)
+    const visibleHistory = 78;
+    const startIdx = Math.max(0, this.visibleBars.length - visibleHistory);
 
     // Update Active Prediction Call & Dynamic Past-Window Winner Brief
     const windowWinnerModel = this.renderPredictionBrief({
@@ -1468,7 +1400,6 @@ class StockPredictorApp {
       historicalErrors: filteredErrors,
       errorHorizonKey: this.errorHorizonKey,
       errorHorizonLabel: HORIZON_LABELS[this.errorHorizonKey] || this.errorHorizonKey,
-      eodMeta: eodSpec,
       sideFilter: this.sideFilter,
       visibleHistory,
     });
@@ -1508,7 +1439,7 @@ class StockPredictorApp {
       const conePart = bocFc
         ? ` · BOCPD ±1σ band: $${bocFc.lower1.toFixed(2)}–$${bocFc.upper1.toFixed(2)}`
         : '';
-      const modeHint = hKey === 'eod' ? `4:00 PM ET closing price (${hSpec.subLabel})` : `5-min close at ${targetTimeStr} (${hLabel})`;
+      const modeHint = hKey === '1m' ? `1-min close at ${targetTimeStr} (${hLabel})` : `5-min close at ${targetTimeStr} (${hLabel})`;
       const dzHint = ensFc.inDeadzone
         ? ' · <strong>Inside 5 bps spread deadzone (no trade)</strong>'
         : '';
@@ -1535,7 +1466,7 @@ class StockPredictorApp {
           if (p.model !== m || p.horizonKey !== hKey || !p.outcome || p.correct === null) return false;
           if (this.sideFilter === 'long' && p.outcome.side !== 'LONG') return false;
           if (this.sideFilter === 'short' && p.outcome.side !== 'SHORT') return false;
-          const idx = hKey === 'eod' ? p.originIdx : (p.resolvedIdx ?? p.targetIdx);
+          const idx = p.resolvedIdx ?? p.targetIdx;
           return idx >= minBarIdx && idx <= maxBarIdx;
         });
         if (rows.length < 3) continue;

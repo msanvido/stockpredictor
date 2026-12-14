@@ -276,9 +276,9 @@ export class BOCPDModel {
 
     for (const item of horizons) {
       const key = typeof item === 'object' ? item.key : item;
-      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
-      // Smoothly damp drift accumulation at long horizons (e.g. EOD) while keeping
-      // short horizons (+5m..+60m) nearly linear; std scales with sqrt(k) * event vol boost.
+      const k = Math.max(0.2, typeof item === 'object' ? item.steps : item);
+      // Smoothly damp drift accumulation across horizons (+1m..+60m);
+      // std scales with sqrt(k) * event vol boost (1m = 0.2 of a 5m bar).
       const effDriftK = (1 - Math.pow(driftDecay, k)) / (1 - driftDecay);
       const eventDecaySum = (1 - Math.pow(0.84, k)) / (1 - 0.84);
       const eventImpulseK = evSent * Math.min(1.0, evInt) * last.predStd * 0.16 * eventDecaySum;
@@ -293,8 +293,8 @@ export class BOCPDModel {
       out[key] = {
         key,
         steps: k,
-        minutes: k * 5,
-        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+        minutes: Math.round(k * 5),
+        label: typeof item === 'object' && item.label ? item.label : `+${Math.round(k * 5)}m`,
         price: meanPrice,
         p10: currentPrice * Math.exp(logRetK - q90Z * logStdK),
         p50: meanPrice,

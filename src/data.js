@@ -160,6 +160,75 @@ export async function fetchIntradayBars(ticker, customProxy = '') {
   };
 }
 
+function parseOneMinuteBars(json) {
+  const result = json?.chart?.result?.[0];
+  const ts = result?.timestamp;
+  const closes = result?.indicators?.quote?.[0]?.close;
+  if (!ts || !closes) return null;
+  const out = [];
+  for (let i = 0; i < ts.length; i++) {
+    const c = closes[i];
+    if (c == null || !Number.isFinite(c)) continue;
+    // Align timestamp to exact minute boundary
+    const time = Math.round((ts[i] * 1000) / 60_000) * 60_000;
+    const prev = out[out.length - 1];
+    if (prev && prev.time === time) {
+      prev.close = c;
+    } else {
+      out.push({ time, close: c });
+    }
+  }
+  return out.length >= 10 ? out : null;
+}
+
+/**
+ * Fetch 1-minute intraday bars (up to 5 days) for exact causal +1m forecast scoring.
+ */
+export async function fetchOneMinuteBars(ticker, customProxy = '') {
+  const symbol = ticker.trim().toUpperCase();
+  const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+    symbol
+  )}?range=5d&interval=1m&includePrePost=true`;
+
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
+
+  const proxyPrefix = typeof customProxy === 'string' ? customProxy.trim() : '';
+  if (proxyPrefix) {
+    try {
+      const json = await fetchJsonWithTimeout(`${proxyPrefix}${encodeURIComponent(targetUrl)}`, 4000);
+      const bars = parseOneMinuteBars(json);
+      if (bars) return bars;
+    } catch {}
+  }
+
+  if (isLocalHost) {
+    try {
+      const localUrl = `/api/chart?symbol=${encodeURIComponent(symbol)}&range=5d&interval=1m&includePrePost=true`;
+      const json = await fetchJsonWithTimeout(localUrl, 6000);
+      const bars = parseOneMinuteBars(json);
+      if (bars) return bars;
+    } catch {}
+  }
+
+  if (Date.now() >= publicProxiesDownUntil) {
+    try {
+      const bars = await Promise.any(
+        PROXIES.map(async (buildUrl) => {
+          const json = await fetchJsonWithTimeout(buildUrl(targetUrl), 4500);
+          const parsed = parseOneMinuteBars(json);
+          if (!parsed) throw new Error('Invalid 1m payload');
+          return parsed;
+        })
+      );
+      if (bars) return bars;
+    } catch {}
+  }
+
+  return null;
+}
+
 function hashSeed(str) {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) {

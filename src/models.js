@@ -19,7 +19,7 @@ import {
   hmmFilterStep,
   Z_90,
   calibratedProbUp,
-} from './quantmath.js?v=20261214f';
+} from './quantmath.js?v=20261214g';
 
 export const TRADE_DEADZONE_PCT = 0.05; // 5 bps (0.05%) round-trip spread/slippage deadzone
 
@@ -124,9 +124,9 @@ export class OrderFlowModel {
 
     for (const item of horizons) {
       const key = typeof item === 'object' ? item.key : item;
-      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+      const k = Math.max(0.2, typeof item === 'object' ? item.steps : item);
 
-      // Short-term order-flow continuation (strongest at +5m/+15m, fades by +60m/EOD)
+      // Short-term order-flow continuation (strongest at +1m..+15m, fades by +60m)
       const flowCum = (1 - Math.pow(flowDecay, k)) / (1 - flowDecay);
       const flowDrift = pressure * safeStd * 0.16 * flowCum;
 
@@ -142,8 +142,8 @@ export class OrderFlowModel {
       out[key] = {
         key,
         steps: k,
-        minutes: k * 5,
-        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+        minutes: Math.round(k * 5),
+        label: typeof item === 'object' && item.label ? item.label : `+${Math.round(k * 5)}m`,
         price: currentPrice * Math.exp(logRetK),
         direction: logRetK >= 0 ? 'UP' : 'DOWN',
         expectedPct: (Math.exp(logRetK) - 1) * 100,
@@ -194,14 +194,14 @@ export class EMATrendModel {
     const vBoost = useVolumeConfirm ? this.volConfirm : 1.0;
     for (const item of horizons) {
       const key = typeof item === 'object' ? item.key : item;
-      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+      const k = Math.max(0.2, typeof item === 'object' ? item.steps : item);
       const cumFactor = (1 - Math.pow(decay, k)) / (1 - decay);
       const logRetK = this.prevSlope * cumFactor * Math.min(1.25, Math.max(0.4, volScale)) * vBoost;
       out[key] = {
         key,
         steps: k,
-        minutes: k * 5,
-        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+        minutes: Math.round(k * 5),
+        label: typeof item === 'object' && item.label ? item.label : `+${Math.round(k * 5)}m`,
         price: currentPrice * Math.exp(logRetK),
         direction: logRetK >= 0 ? 'UP' : 'DOWN',
         expectedPct: (Math.exp(logRetK) - 1) * 100,
@@ -250,19 +250,25 @@ export class AR1MeanReversionModel {
     const lastRet = this.returns.length ? this.returns[this.returns.length - 1] : 0;
     for (const item of horizons) {
       const key = typeof item === 'object' ? item.key : item;
-      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+      const k = Math.max(0.2, typeof item === 'object' ? item.steps : item);
       let cumRet = 0;
-      let rPrev = lastRet;
-      for (let s = 1; s <= k; s++) {
-        const rNext = this.mu + this.phi * (rPrev - this.mu);
-        cumRet += rNext;
-        rPrev = rNext;
+      if (k < 1) {
+        const r1 = this.mu + this.phi * (lastRet - this.mu);
+        cumRet = r1 * k;
+      } else {
+        let rPrev = lastRet;
+        const nSteps = Math.round(k);
+        for (let s = 1; s <= nSteps; s++) {
+          const rNext = this.mu + this.phi * (rPrev - this.mu);
+          cumRet += rNext;
+          rPrev = rNext;
+        }
       }
       out[key] = {
         key,
         steps: k,
-        minutes: k * 5,
-        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+        minutes: Math.round(k * 5),
+        label: typeof item === 'object' && item.label ? item.label : `+${Math.round(k * 5)}m`,
         price: currentPrice * Math.exp(cumRet),
         direction: cumRet >= 0 ? 'UP' : 'DOWN',
         expectedPct: (Math.exp(cumRet) - 1) * 100,
@@ -401,7 +407,7 @@ export class OUGarchModel {
     const out = {};
     const maxK = Math.max(
       1,
-      ...horizons.map((h) => (typeof h === 'object' ? h.steps : h))
+      ...horizons.map((h) => Math.ceil(typeof h === 'object' ? h.steps : h))
     );
     const varPath = garchForecast(this.omega, this.alpha, this.beta, this.condVar, maxK);
     const cumVar = new Float64Array(maxK + 1);
@@ -425,8 +431,9 @@ export class OUGarchModel {
 
     for (const item of horizons) {
       const key = typeof item === 'object' ? item.key : item;
-      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
-      const sigmaK = Math.sqrt(Math.max(cumVar[k], 1e-12));
+      const k = Math.max(0.2, typeof item === 'object' ? item.steps : item);
+      const kVar = k < 1 ? varPath[0] * k : cumVar[Math.min(maxK, Math.round(k))];
+      const sigmaK = Math.sqrt(Math.max(kVar, 1e-12));
 
       let logRetK = 0;
       if (isReverting) {
@@ -446,8 +453,8 @@ export class OUGarchModel {
       out[key] = {
         key,
         steps: k,
-        minutes: k * 5,
-        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+        minutes: Math.round(k * 5),
+        label: typeof item === 'object' && item.label ? item.label : `+${Math.round(k * 5)}m`,
         price: currentPrice * Math.exp(logRetK),
         sigmaK,
         direction: logRetK >= 0 ? 'UP' : 'DOWN',
@@ -537,7 +544,7 @@ export class RegimeHMMModel {
     const { P, means, stds } = this.params;
     const maxK = Math.max(
       1,
-      ...horizons.map((h) => (typeof h === 'object' ? h.steps : h))
+      ...horizons.map((h) => Math.ceil(typeof h === 'object' ? h.steps : h))
     );
 
     // Propagate Markov state distribution forward h = 1..maxK
@@ -559,15 +566,16 @@ export class RegimeHMMModel {
 
     for (const item of horizons) {
       const key = typeof item === 'object' ? item.key : item;
-      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+      const k = Math.max(0.2, typeof item === 'object' ? item.steps : item);
+      const rawRet = k < 1 ? cumRet[1] * k : cumRet[Math.min(maxK, Math.round(k))];
       const maxMove = blendStd * Math.sqrt(k) * 1.15;
-      const logRetK = Math.max(-maxMove, Math.min(maxMove, cumRet[k]));
+      const logRetK = Math.max(-maxMove, Math.min(maxMove, rawRet));
 
       out[key] = {
         key,
         steps: k,
-        minutes: k * 5,
-        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+        minutes: Math.round(k * 5),
+        label: typeof item === 'object' && item.label ? item.label : `+${Math.round(k * 5)}m`,
         price: currentPrice * Math.exp(logRetK),
         direction: logRetK >= 0 ? 'UP' : 'DOWN',
         expectedPct: (Math.exp(logRetK) - 1) * 100,
@@ -699,14 +707,14 @@ export class CrossAssetModel {
 
     for (const item of horizons) {
       const key = typeof item === 'object' ? item.key : item;
-      const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+      const k = Math.max(0.2, typeof item === 'object' ? item.steps : item);
 
       if (!this.ready) {
         out[key] = {
           key,
           steps: k,
-          minutes: k * 5,
-          label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+          minutes: Math.round(k * 5),
+          label: typeof item === 'object' && item.label ? item.label : `+${Math.round(k * 5)}m`,
           price: currentPrice,
           direction: 'UP',
           expectedPct: 0,
@@ -714,8 +722,11 @@ export class CrossAssetModel {
         continue;
       }
 
-      // 1. Short-horizon benchmark lead-lag impulse (decays rapidly after +15m)
-      const leadWeight = Math.abs(this.leadLag) > 0.03 ? this.leadLag * Math.pow(0.7, k - 1) : 0;
+      // 1. Short-horizon benchmark lead-lag impulse (scales down smoothly for +1m, decays after +15m)
+      const leadWeight =
+        Math.abs(this.leadLag) > 0.03
+          ? this.leadLag * Math.pow(0.7, Math.max(0, k - 1)) * Math.min(1, k)
+          : 0;
       const leadSignal = leadWeight * this.lastBenchRet * Math.max(0.5, Math.min(2.5, Math.abs(this.beta)));
 
       // 2. Beta-adjusted residual spread reversion toward benchmark equilibrium
@@ -732,8 +743,8 @@ export class CrossAssetModel {
       out[key] = {
         key,
         steps: k,
-        minutes: k * 5,
-        label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+        minutes: Math.round(k * 5),
+        label: typeof item === 'object' && item.label ? item.label : `+${Math.round(k * 5)}m`,
         price: currentPrice * Math.exp(logRetK),
         direction: logRetK >= 0 ? 'UP' : 'DOWN',
         expectedPct: (Math.exp(logRetK) - 1) * 100,
@@ -828,7 +839,7 @@ export class AdaptiveEnsembleWeighter {
  * never corrupts long-horizon weights and vice versa.
  */
 export class HorizonAdaptiveWeighter {
-  constructor(horizonKeys = ['5m', '15m', '30m', '60m', 'eod'], opts = {}) {
+  constructor(horizonKeys = ['1m', '5m', '15m', '30m', '60m'], opts = {}) {
     this.horizonKeys = horizonKeys;
     this.opts = opts;
     this.reset();
@@ -867,7 +878,7 @@ export function enrichModelQuantiles(currentPrice, fc, basePredStd = 0.002) {
   const safeBase = Math.max(basePredStd || 0.002, 1e-4);
   for (const item of Object.values(fc)) {
     if (!item || !Number.isFinite(item.price)) continue;
-    const k = Math.max(1, item.steps || 1);
+    const k = Math.max(0.2, item.steps || 1);
     const logRetK = Math.log(Math.max(item.price, 1e-6) / currentPrice);
     const sigmaK = Number.isFinite(item.sigmaK) && item.sigmaK > 0
       ? item.sigmaK
@@ -894,7 +905,7 @@ export function buildEnsembleForecast(
 
   for (const item of horizons) {
     const key = typeof item === 'object' ? item.key : item;
-    const k = Math.max(1, typeof item === 'object' ? item.steps : item);
+    const k = Math.max(0.2, typeof item === 'object' ? item.steps : item);
     // Support either per-horizon weight map { '5m': {...}, ... } or flat weight map
     const wMap = weightsByHorizon?.[key] && typeof weightsByHorizon[key] === 'object'
       ? weightsByHorizon[key]
@@ -942,8 +953,8 @@ export function buildEnsembleForecast(
     out[key] = {
       key,
       steps: k,
-      minutes: k * 5,
-      label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
+      minutes: Math.round(k * 5),
+      label: typeof item === 'object' && item.label ? item.label : `+${Math.round(k * 5)}m`,
       price,
       p10,
       p50: price,
