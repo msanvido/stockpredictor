@@ -108,6 +108,7 @@ class StockPredictorApp {
     this.allBars = [];
     this.visibleBars = [];
     this.oneMinCloseByTime = new Map();
+    this.latestOneMinTime = 0;
     this.replayQueue = [];
     this.mode = 'live'; // 'live' | 'replay'
     this.isPlaying = false;
@@ -193,19 +194,34 @@ class StockPredictorApp {
       return;
     }
 
-    // Live Market mode
+    // Live Market mode: unified 1-minute clock aligned to :03 past each minute
     if (this.isPlaying && this.nextStepAtMs) {
       const remMs = Math.max(0, this.nextStepAtMs - now);
-      el.textContent = remMs <= 300 ? 'Updating…' : `Next est ${fmtMmSs(remMs)}`;
+      el.textContent = remMs <= 400 ? 'Updating…' : `Next est ${fmtMmSs(remMs)}`;
       el.classList.add('is-live-poll');
       return;
     }
 
-    // Even when Live Poll isn't toggled on, show countdown to next clock-aligned bar close
-    const stepMs = this.errorHorizonKey === '1m' ? 60_000 : 5 * 60_000;
-    const label = this.errorHorizonKey === '1m' ? 'Next 1m bar' : 'Next 5m bar';
-    const remMs = stepMs - (now % stepMs);
-    el.textContent = `${label} ${fmtMmSs(remMs)}`;
+    // Idle Live mode: show countdown to the same 1-minute live estimate boundary
+    const nextMinMs = this.computeNextMinutePollMs(now);
+    const remMs = Math.max(0, nextMinMs - now);
+    el.textContent = `Next 1m bar ${fmtMmSs(remMs)}`;
+  }
+
+  computeNextMinutePollMs(now = Date.now()) {
+    // Align to :03 seconds past each minute so Yahoo Finance has published the new 1m/5m bar
+    const baseMin = Math.floor(now / 60_000) * 60_000;
+    const candidate = baseMin + 63_000;
+    return candidate - now < 2_500 ? candidate + 60_000 : candidate;
+  }
+
+  getLiveAnchorTime(lastBar) {
+    if (!lastBar) return Date.now();
+    if (this.mode !== 'live') return lastBar.time;
+    const quoteMin = this.liveQuote?.liveTime
+      ? Math.floor(this.liveQuote.liveTime / 60_000) * 60_000
+      : 0;
+    return Math.max(lastBar.time, this.latestOneMinTime || 0, quoteMin);
   }
 
   bindUI() {
@@ -647,6 +663,7 @@ class StockPredictorApp {
       this.benchBars = benchData?.bars || [];
       this.benchByTime = new Map(this.benchBars.map((b) => [b.time, b]));
       this.oneMinCloseByTime = new Map((oneMinBars || []).map((b) => [b.time, b.close]));
+      this.latestOneMinTime = oneMinBars?.length ? oneMinBars[oneMinBars.length - 1].time : 0;
       this.tickerEvents = eventsData?.events || [];
       this.corporateActions = eventsData?.corporateActions || [];
       this.dividendInfo = eventsData?.dividendInfo || null;
@@ -771,8 +788,10 @@ class StockPredictorApp {
         }
 
         if (i >= 40) {
-          this.scorePendingPredictions(i, bar);
-          this.recordPredictionsAtBar(i, bar, latestVolScale, latestState.predStd);
+          const isFinalBar = i === this.visibleBars.length - 1;
+          const anchorTime = isFinalBar ? this.getLiveAnchorTime(bar) : bar.time;
+          this.scorePendingPredictions(i, bar, isFinalBar ? anchorTime : bar.time);
+          this.recordPredictionsAtBar(i, bar, latestVolScale, latestState.predStd, anchorTime);
         }
       } else {
         this.ouGarch.update(bar.close, null);
@@ -811,8 +830,9 @@ class StockPredictorApp {
     return mapped;
   }
 
-  recordPredictionsAtBar(barIdx, bar, volScale, predStd = 0.002) {
-    const specs = buildHorizonSpecs(bar.time);
+  recordPredictionsAtBar(barIdx, bar, volScale, predStd = 0.002, anchorTimeMs = null) {
+    const originTime = anchorTimeMs ?? bar.time;
+    const specs = buildHorizonSpecs(originTime);
     const bFc = enrichModelQuantiles(bar.close, this.bocpd.forecast(bar.close, specs), predStd);
     const eFc = enrichModelQuantiles(bar.close, this.ema.forecast(bar.close, specs, volScale, this.volumeAdaptive), predStd);
     const aFc = enrichModelQuantiles(bar.close, this.ar1.forecast(bar.close, specs), predStd);
@@ -871,7 +891,7 @@ class StockPredictorApp {
         this.predictions.push({
           id: `${barIdx}-${modelName}-${h.key}`,
           originIdx: barIdx,
-          originTime: bar.time,
+          originTime,
           originPrice: bar.close,
           benchOriginClose,
           stockBeta,
@@ -908,12 +928,13 @@ class StockPredictorApp {
     }
   }
 
-  scorePendingPredictions(barIdx, bar) {
+  scorePendingPredictions(barIdx, bar, clockTimeMs = null) {
     const maxLateMs = 5 * 60 * 1000; // allow at most 1 missed 5m bar; expire overnight/large gaps
+    const evalTime = Math.max(bar.time, clockTimeMs ?? bar.time);
     const benchActualClose = this.benchByTime.get(bar.time)?.close ?? null;
     for (const p of this.predictions) {
       if (p.outcome !== null || p.expired) continue;
-      if (bar.time >= p.targetTime) {
+      if (evalTime >= p.targetTime) {
         if (bar.time - p.targetTime > maxLateMs) {
           p.expired = true;
           continue;
@@ -922,15 +943,15 @@ class StockPredictorApp {
         let resolvedPrice = bar.close;
         let resolvedTime = bar.time;
 
-        // Exact 1-minute scoring for +1m predictions using real Yahoo 1m bars (strictly <= bar.time)
+        // Exact 1-minute scoring for +1m predictions using real Yahoo 1m bars (strictly <= evalTime)
         if (p.horizonKey === '1m') {
           if (this.oneMinCloseByTime.size > 0) {
             const targetMin = Math.round(p.targetTime / 60_000) * 60_000;
             const exactClose =
               this.oneMinCloseByTime.get(targetMin) ??
-              (targetMin + 60_000 <= bar.time ? this.oneMinCloseByTime.get(targetMin + 60_000) : undefined);
+              (targetMin + 60_000 <= evalTime ? this.oneMinCloseByTime.get(targetMin + 60_000) : undefined);
             if (!Number.isFinite(exactClose)) {
-              p.expired = true;
+              if (bar.time > p.targetTime + 60_000) p.expired = true;
               continue;
             }
             resolvedPrice = exactClose;
@@ -940,6 +961,9 @@ class StockPredictorApp {
             p.expired = true;
             continue;
           }
+        } else if (bar.time < p.targetTime) {
+          // 5m..60m horizons wait for the corresponding 5m bar
+          continue;
         }
 
         p.resolvedIdx = barIdx;
@@ -997,26 +1021,38 @@ class StockPredictorApp {
       }
     } else {
       const customProxy = document.getElementById('proxyInput')?.value || '';
-      const data = await fetchIntradayBars(this.activeTicker, customProxy);
+      const [data, oneMinBars, benchData] = await Promise.all([
+        fetchIntradayBars(this.activeTicker, customProxy),
+        fetchOneMinuteBars(this.activeTicker, customProxy).catch(() => null),
+        fetchCachedBars(this.benchSymbol, customProxy, true).catch(() => null),
+      ]);
+      seedBarCache(this.activeTicker, data);
+      const prevLivePrice = this.liveQuote?.livePrice ?? this.visibleBars[this.visibleBars.length - 1]?.close;
       this.liveQuote = data.quote || this.liveQuote;
       this.dataSource = data.source || this.dataSource;
-      const lastVisible = this.visibleBars[this.visibleBars.length - 1];
-      const lastVisibleTime = lastVisible?.time || 0;
-      const newer = data.bars.filter((b) => b.time > lastVisibleTime);
-      const latestRemote = data.bars[data.bars.length - 1];
-      if (newer.length > 0) {
-        nextBar = newer[0];
-      } else if (latestRemote && lastVisible && latestRemote.time === lastVisibleTime && latestRemote.close !== lastVisible.close) {
-        // Update in-progress 5m bar live price
-        this.visibleBars[this.visibleBars.length - 1] = latestRemote;
-        this.setStatus(`Live · updated ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`, data.source);
-        this.rebuildAndScore();
-        return;
-      } else {
-        this.setStatus(`Live · up to date (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})`, data.source);
-        if (this.lastState) this.renderDashboard(this.lastState, this.lastVolScale, false);
-        return;
+      if (oneMinBars?.length) {
+        this.oneMinCloseByTime = new Map(oneMinBars.map((b) => [b.time, b.close]));
+        this.latestOneMinTime = oneMinBars[oneMinBars.length - 1].time;
       }
+      if (benchData?.bars?.length) {
+        this.benchBars = benchData.bars;
+        this.benchByTime = new Map(this.benchBars.map((b) => [b.time, b]));
+      }
+
+      // Sync latest 5m bars (append newly completed 5m bars + update in-progress bar)
+      this.allBars = data.bars.length > 320 ? data.bars.slice(-320) : data.bars;
+      this.visibleBars = [...this.allBars];
+
+      const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      this.setStatus(`Live · updated ${nowStr}`, data.source);
+
+      // Atomically recompute all models, Scorecard, Diagnostics, Chart & Live Prediction Ledger
+      this.rebuildAndScore();
+      const newLivePrice = this.liveQuote?.livePrice ?? this.visibleBars[this.visibleBars.length - 1]?.close;
+      if (prevLivePrice && newLivePrice && newLivePrice !== prevLivePrice) {
+        this.flashPriceCard(newLivePrice >= prevLivePrice);
+      }
+      return;
     }
 
     if (!nextBar) return;
@@ -1076,22 +1112,45 @@ class StockPredictorApp {
 
   startTimer() {
     if (this.timer) {
+      clearTimeout(this.timer);
       clearInterval(this.timer);
       this.timer = null;
     }
     this.isPlaying = true;
     this.updatePlayButton();
-    const intervalMs = this.mode === 'replay' ? this.replayIntervalMs : 30000;
-    this.nextStepAtMs = Date.now() + intervalMs;
-    this.updateCountdownDisplay();
-    this.timer = setInterval(() => {
+
+    if (this.mode === 'replay') {
+      const intervalMs = this.replayIntervalMs;
       this.nextStepAtMs = Date.now() + intervalMs;
-      this.stepForward();
-    }, intervalMs);
+      this.updateCountdownDisplay();
+      this.timer = setInterval(() => {
+        this.nextStepAtMs = Date.now() + intervalMs;
+        this.stepForward();
+      }, intervalMs);
+    } else {
+      // Live Market: poll every 1 minute aligned cleanly to :03 past the minute boundary
+      const scheduleNextLivePoll = () => {
+        if (!this.isPlaying || this.mode !== 'live') return;
+        const targetMs = this.computeNextMinutePollMs(Date.now());
+        this.nextStepAtMs = targetMs;
+        this.updateCountdownDisplay();
+        const delayMs = Math.max(500, targetMs - Date.now());
+        this.timer = setTimeout(async () => {
+          if (!this.isPlaying || this.mode !== 'live') return;
+          try {
+            await this.stepForward();
+          } finally {
+            scheduleNextLivePoll();
+          }
+        }, delayMs);
+      };
+      scheduleNextLivePoll();
+    }
   }
 
   stopTimer() {
     if (this.timer) {
+      clearTimeout(this.timer);
       clearInterval(this.timer);
       this.timer = null;
     }
@@ -1117,7 +1176,8 @@ class StockPredictorApp {
     const windowStartBar = this.visibleBars[Math.max(0, this.visibleBars.length - 78)] || this.visibleBars[0];
     if (!lastBar || !latestState) return;
 
-    const specs = buildHorizonSpecs(lastBar.time);
+    const liveAnchorTime = this.getLiveAnchorTime(lastBar);
+    const specs = buildHorizonSpecs(liveAnchorTime);
     const bocpdFc = enrichModelQuantiles(lastBar.close, this.bocpd.forecast(lastBar.close, specs), latestState.predStd);
     const emaFc = enrichModelQuantiles(lastBar.close, this.ema.forecast(lastBar.close, specs, volScale, this.volumeAdaptive), latestState.predStd);
     const ar1Fc = enrichModelQuantiles(lastBar.close, this.ar1.forecast(lastBar.close, specs), latestState.predStd);
