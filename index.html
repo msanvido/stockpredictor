@@ -31,6 +31,7 @@
               <span class="pulse-dot" aria-hidden="true"></span>
               <span class="source-label">Loading...</span>
             </span>
+            <span id="earningsBadge" class="badge neutral earnings-pill" hidden>Earnings: —</span>
           </div>
           <p class="brand-sub">Bayesian Online Changepoint Detection · 5m Multi-Model Forecast</p>
         </div>
@@ -259,6 +260,7 @@
             <button type="button" class="legend-item active" data-series="ema" aria-pressed="true"><i class="dot ema"></i>EMA+Vol</button>
             <button type="button" class="legend-item active" data-series="ar1" aria-pressed="true"><i class="dot ar1"></i>AR(1)</button>
             <button type="button" class="legend-item active" data-series="shifts" aria-pressed="true"><i class="dot shift"></i>Shifts</button>
+            <button type="button" class="legend-item active" data-series="events" aria-pressed="true"><i class="dot event"></i>Events</button>
             <button type="button" class="legend-item active" data-series="markers" aria-pressed="true"><i class="dot ok"></i>Scored</button>
           </div>
         </div>
@@ -427,6 +429,44 @@
             <tbody id="ledgerBody"></tbody>
           </table>
         </div>
+      </div>
+    </section>
+
+    <section class="panel events-panel" aria-label="Company news, earnings, and catalyst simulator">
+      <div class="panel-head">
+        <div>
+          <h3>News, Earnings &amp; Catalyst Feed</h3>
+          <p class="panel-sub">Strictly causal event pulses adjust BOCPD changepoint hazard, reset prior, and ±1σ/2σ uncertainty cones</p>
+        </div>
+        <div class="events-head-badges">
+          <span id="panelEarningsBadge" class="badge neutral">Earnings: —</span>
+          <span id="eventPulseBadge" class="badge neutral">Quiet News</span>
+        </div>
+      </div>
+
+      <form id="addEventForm" class="sim-event-form" aria-label="Simulate breaking news or earnings catalyst">
+        <input id="eventTitleInput" type="text" placeholder="Simulate breaking catalyst (e.g., Q4 EPS beats by 18%, raises guidance)…" maxlength="140" autocomplete="off" />
+        <select id="eventCategorySelect" aria-label="Event category">
+          <option value="EARNINGS">Earnings</option>
+          <option value="ANALYST">Analyst</option>
+          <option value="LEGAL/REG">Legal / Reg</option>
+          <option value="M&amp;A/DEAL">M&amp;A / Deal</option>
+          <option value="PRODUCT/EXEC">Product / Exec</option>
+          <option value="NEWS">Macro / News</option>
+        </select>
+        <select id="eventSentimentSelect" aria-label="Event sentiment">
+          <option value="0.85">Strong Bullish (+0.85)</option>
+          <option value="0.45">Bullish (+0.45)</option>
+          <option value="0">High-Vol Neutral (0.00)</option>
+          <option value="-0.45">Bearish (−0.45)</option>
+          <option value="-0.85">Strong Bearish (−0.85)</option>
+        </select>
+        <button type="submit" class="btn primary">+ Inject Event</button>
+        <button type="button" id="clearSimEventsBtn" class="btn ghost" hidden>Clear Sim</button>
+      </form>
+
+      <div id="eventsFeedList" class="events-list" aria-live="polite">
+        <div class="events-empty">Fetching company headlines &amp; earnings schedule…</div>
       </div>
     </section>
 

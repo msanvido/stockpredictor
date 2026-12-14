@@ -5,7 +5,8 @@
  *   1. Volume-adaptive hazard rate h_t (surging volume accelerates regime shifts)
  *   2. Volume-weighted Bayesian evidence weight w_t (high-volume bars carry
  *      more posterior conviction than thin prints)
- *   3. Order-flow tilted reset prior mu_{0,t} when a changepoint fires
+ *   3. Order-flow & event-catalyst tilted reset prior mu_{0,t} when a changepoint fires
+ *   4. Causal news/earnings event pulse (hazard boost + uncertainty cone widening)
  *
  * Strictly causal — zero lookahead, zero dependencies.
  */
@@ -71,6 +72,7 @@ export class BOCPDModel {
     this.logR = [0.0];
     this.history = [];
     this.prevExpRunLen = 0;
+    this.lastEventPulse = { intensity: 0, sentiment: 0 };
   }
 
   /**
@@ -89,8 +91,9 @@ export class BOCPDModel {
   }
 
   /**
-   * Observe one new log return x_t along with optional causal volume & order-flow
-   * context ({ relVol, orderFlow }) and return the updated posterior state.
+   * Observe one new log return x_t along with optional causal volume, order-flow,
+   * and news/earnings event context ({ relVol, orderFlow, eventIntensity, eventSentiment })
+   * and return the updated posterior state.
    */
   update(x, context = {}) {
     const rawRelVol = Number.isFinite(context.relVol) && context.relVol > 0 ? context.relVol : 1.0;
@@ -98,12 +101,22 @@ export class BOCPDModel {
     const orderFlow = Number.isFinite(context.orderFlow)
       ? Math.max(-1.0, Math.min(1.0, context.orderFlow))
       : 0.0;
+    const eventIntensity = Number.isFinite(context.eventIntensity)
+      ? Math.max(0.0, Math.min(1.5, context.eventIntensity))
+      : 0.0;
+    const eventSentiment = Number.isFinite(context.eventSentiment)
+      ? Math.max(-1.0, Math.min(1.0, context.eventSentiment))
+      : 0.0;
 
-    // 1. Volume-adaptive hazard rate h_t
+    // 1. Volume- & Event-adaptive hazard rate h_t
     let effH = this.h;
     if (this.volumeAdaptive) {
       const volMultiplier = 0.75 + 0.25 * Math.pow(relVol, 1.35);
       effH = Math.max(this.h * 0.5, Math.min(Math.min(0.45, this.h * 4.5), this.h * volMultiplier));
+    }
+    if (eventIntensity > 0.01) {
+      const eventHazardMult = 1.0 + 0.85 * eventIntensity;
+      effH = Math.min(Math.min(0.55, this.h * 6.0), effH * eventHazardMult);
     }
 
     // 2. Volume-weighted Bayesian evidence weight w_t
@@ -111,11 +124,17 @@ export class BOCPDModel {
       ? Math.max(0.5, Math.min(2.0, Math.sqrt(relVol)))
       : 1.0;
 
-    // 3. Order-flow tilted reset prior mean mu_{0,t} for fresh regimes (r_t = 0)
+    // 3. Order-flow & catalyst-tilted reset prior mean mu_{0,t} for fresh regimes (r_t = 0)
     const priorStd = Math.sqrt(Math.max(this.beta0 / Math.max(this.alpha0 - 1.0, 0.5), 1e-10));
-    const resetMu0 = this.volumeAdaptive
-      ? this.mu0 + Math.max(-0.35, Math.min(0.35, orderFlow * 0.28)) * priorStd
-      : this.mu0;
+    const flowTilt = this.volumeAdaptive
+      ? Math.max(-0.35, Math.min(0.35, orderFlow * 0.28))
+      : 0.0;
+    const eventTilt = Math.max(
+      -0.42,
+      Math.min(0.42, eventSentiment * Math.min(1.0, eventIntensity) * 0.42)
+    );
+    const totalTilt = Math.max(-0.55, Math.min(0.55, flowTilt + eventTilt));
+    const resetMu0 = this.mu0 + totalTilt * priorStd;
 
     const L = this.mu.length;
     const logPred = new Float64Array(L);
@@ -220,6 +239,8 @@ export class BOCPDModel {
     const runDrop = expRunLen - this.prevExpRunLen;
     this.prevExpRunLen = expRunLen;
 
+    this.lastEventPulse = { intensity: eventIntensity, sentiment: eventSentiment };
+
     const state = {
       predMean,
       predStd,
@@ -231,6 +252,8 @@ export class BOCPDModel {
       effLambda: 1.0 / effH,
       evidenceWeight,
       orderFlow,
+      eventIntensity,
+      eventSentiment,
       isRegimeShift: runDrop < -Math.max(8, this.hazardLambda * 0.25),
     };
     this.history.push(state);
@@ -247,15 +270,20 @@ export class BOCPDModel {
     if (!last) return {};
     const out = {};
     const driftDecay = 0.97;
+    const evInt = last.eventIntensity || 0;
+    const evSent = last.eventSentiment || 0;
+    const volMult = 1.0 + 0.30 * Math.min(1.5, evInt);
 
     for (const item of horizons) {
       const key = typeof item === 'object' ? item.key : item;
       const k = Math.max(1, typeof item === 'object' ? item.steps : item);
       // Smoothly damp drift accumulation at long horizons (e.g. EOD) while keeping
-      // short horizons (+5m..+60m) nearly linear; std scales with sqrt(k).
+      // short horizons (+5m..+60m) nearly linear; std scales with sqrt(k) * event vol boost.
       const effDriftK = (1 - Math.pow(driftDecay, k)) / (1 - driftDecay);
-      const logRetK = last.predMean * effDriftK;
-      const logStdK = last.predStd * Math.sqrt(k);
+      const eventDecaySum = (1 - Math.pow(0.84, k)) / (1 - 0.84);
+      const eventImpulseK = evSent * Math.min(1.0, evInt) * last.predStd * 0.16 * eventDecaySum;
+      const logRetK = last.predMean * effDriftK + eventImpulseK;
+      const logStdK = last.predStd * Math.sqrt(k) * volMult;
       const meanPrice = currentPrice * Math.exp(logRetK);
       out[key] = {
         key,

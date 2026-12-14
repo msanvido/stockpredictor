@@ -6,7 +6,8 @@ Interactive intraday forecasting dashboard running **Volume-Adaptive Bayesian On
 
 ## Features
 
-- **Volume-Adaptive BOCPD (`src/bocpd.js`):** Adams & MacKay (2007) Normal-Inverse-Gamma conjugate engine extended with volume-adaptive hazard rate $h_t$, volume-weighted Bayesian evidence updates, and order-flow tilted changepoint reset priors.
+- **Volume-Adaptive & Event-Aware BOCPD (`src/bocpd.js`, `src/events.js`):** Adams & MacKay (2007) Normal-Inverse-Gamma conjugate engine extended with volume-adaptive hazard rate $h_t$, volume-weighted Bayesian evidence updates, order-flow & news-sentiment tilted changepoint reset priors, and causal time-decayed news/earnings pulses that boost hazard and widen ±1σ/±2σ cones.
+- **News, Earnings & Catalyst Simulator (`src/events.js`, `server.py`):** Fetches live timestamped company headlines (Yahoo Finance search) and upcoming earnings dates (Nasdaq) via `/api/events`, plots vertical event markers & headline hover tooltips on the chart, displays an earnings countdown badge, and includes a **`+ Inject Event`** simulator to stress-test hypothetical catalysts (e.g., earnings beat, downgrade, legal probe).
 - **Multi-Model Ensemble & Quant Math (`src/models.js`, `src/quantmath.js`):** Blends **BOCPD**, **OrderFlow (CLV + CMF + VWAP)**, **OU-GARCH (Level 5 Ornstein-Uhlenbeck Half-Life + GARCH(1,1))**, **RegimeHMM (Level 10 2-State Causal Gaussian HMM)**, **MarketBeta (`QQQ`/`SPY` Lead-Lag & Beta Residual)**, **EMA+Vol**, and **AR(1)** via **Per-Horizon Online Adaptive Hedge Weighters** driven by Asymmetric Directional Loss, with a 5 bps spread deadzone (`HOLD`) filter.
 - **Stat-Arb & Pairs Dislocation Scanner (`src/statarb.js`):** Scans cointegrated equity pairs (`NVDA/AMD`, `AAPL/MSFT`, `AMZN/MSFT`, `META/GOOGL`, `QQQ/SPY`, and ETF residuals) for rolling OLS hedge ratios ($\beta$), spread Z-scores, OU half-lives, lag-1 lead-lag, BOCPD spread-break protection, and 60-minute cross-sectional basket dispersion.
 - **Risk Sizing & Statistical Significance:** Incorporates tested formulas adapted from [`51bodila/quant-trading-math`](https://github.com/51bodila/quant-trading-math)—**Half-Kelly sizing**, **95% Parametric VaR & Expected Shortfall (ES/CVaR)**, **Max Drawdown**, **Sharpe t-stat / p-value**, and **Deflated Sharpe Ratio (DSR)** across `N=30` model×horizon trials.
@@ -27,8 +28,9 @@ Then open [http://localhost:8080](http://localhost:8080).
 
 - `index.html` — Dashboard layout & controls
 - `styles.css` — Layered dark trading terminal theme
-- `server.py` — Local static server + same-origin `/api/chart` Yahoo Finance proxy
-- `src/bocpd.js` — Volume-adaptive NIG BOCPD engine + ±1σ / ±2σ cones
+- `server.py` — Local static server + same-origin `/api/chart` & `/api/events` proxies
+- `src/bocpd.js` — Volume- & event-adaptive NIG BOCPD engine + ±1σ / ±2σ cones
+- `src/events.js` — Live company news & earnings fetcher, headline classifier/scorer, and causal event pulse engine
 - `src/models.js` — `OrderFlowModel`, `EMATrendModel`, `AR1MeanReversionModel`, asymmetric directional scoring, and `AdaptiveEnsembleWeighter`
 - `src/data.js` — Live 5-minute bar fetcher (local `/api/chart`, CORS proxy fallback, synthetic regime-switching fallback)
 - `src/chart.js` — High-DPI synchronized two-pane Canvas chart with rich hover tooltips

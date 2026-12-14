@@ -37,6 +37,7 @@ export class StockForecastChart {
       ema: true,
       ar1: true,
       shifts: true,
+      events: true,
       markers: true,
     };
 
@@ -74,6 +75,7 @@ export class StockForecastChart {
       marketBetaForecast,
       ensembleForecast,
       regimeShiftIndices = [],
+      chartEvents = [], // [{ barIdx, time, title, category, sentiment, impact, manual }]
       scoredMarkers = [],
       historicalErrors = [], // [{ barIdx, originIdx, originPrice, originTime, side, predPrice, actualPrice, diffDollar, diffPct, directionalEdgePct, asymLossPct, outcomeType, correct }]
       errorHorizonKey = '15m',
@@ -130,6 +132,19 @@ export class StockForecastChart {
       if (err.barIdx >= startIdx && err.barIdx < bars.length) {
         errByAbsIdx.set(err.barIdx, err);
         visibleErrors.push(err);
+      }
+    }
+
+    // Map visible chart events by absolute barIdx (keep highest-impact event per bar)
+    const eventByAbsIdx = new Map();
+    const visibleEvents = [];
+    for (const ev of chartEvents) {
+      if (ev.barIdx >= startIdx && ev.barIdx < bars.length) {
+        visibleEvents.push(ev);
+        const existing = eventByAbsIdx.get(ev.barIdx);
+        if (!existing || ev.impact >= existing.impact) {
+          eventByAbsIdx.set(ev.barIdx, ev);
+        }
       }
     }
 
@@ -248,6 +263,74 @@ export class StockForecastChart {
             ctx.fillText('SHIFT', x, priceTop + 15);
             lastLabelX = x;
           }
+        }
+      }
+      ctx.restore();
+    }
+
+    // News & Catalyst event vertical markers (bottom of upper price pane)
+    if (this.visibility.events && visibleEvents.length > 0) {
+      ctx.save();
+      const sortedEvs = Array.from(eventByAbsIdx.values()).sort((a, b) => a.barIdx - b.barIdx);
+      let lastEvLabelX = -100;
+      for (const ev of sortedEvs) {
+        const x = xForSlot(ev.barIdx - startIdx);
+        const isBull = ev.sentiment > 0.1;
+        const isBear = ev.sentiment < -0.1;
+        const strokeCol = ev.manual
+          ? 'rgba(192, 132, 252, 0.55)'
+          : isBull
+          ? 'rgba(52, 211, 153, 0.42)'
+          : isBear
+          ? 'rgba(251, 113, 133, 0.42)'
+          : 'rgba(56, 189, 248, 0.42)';
+        const fillBg = ev.manual
+          ? 'rgba(168, 85, 247, 0.22)'
+          : isBull
+          ? 'rgba(16, 185, 129, 0.18)'
+          : isBear
+          ? 'rgba(244, 63, 94, 0.18)'
+          : 'rgba(56, 189, 248, 0.18)';
+        const textCol = ev.manual
+          ? '#d8b4fe'
+          : isBull
+          ? '#34d399'
+          : isBear
+          ? '#fda4af'
+          : '#7dd3fc';
+
+        ctx.strokeStyle = strokeCol;
+        ctx.lineWidth = ev.manual ? 1.5 : 1.1;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x, priceTop + 20);
+        ctx.lineTo(x, priceBottom);
+        ctx.stroke();
+
+        if (x - lastEvLabelX > 48) {
+          const pillLabel = ev.manual
+            ? 'SIM'
+            : ev.category === 'EARNINGS'
+            ? 'EARN'
+            : isBull
+            ? 'NEWS+'
+            : isBear
+            ? 'NEWS−'
+            : 'NEWS';
+          const pillW = pillLabel.length > 4 ? 42 : 36;
+          const px = Math.max(pad.left + 2, Math.min(pad.left + plotW - pillW - 2, x - pillW / 2));
+          ctx.setLineDash([]);
+          roundRectPath(ctx, px, priceBottom - 20, pillW, 15, 4);
+          ctx.fillStyle = fillBg;
+          ctx.fill();
+          ctx.strokeStyle = strokeCol;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = textCol;
+          ctx.font = '700 8.8px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(pillLabel, px + pillW / 2, priceBottom - 9.5);
+          lastEvLabelX = x;
         }
       }
       ctx.restore();
@@ -789,8 +872,12 @@ export class StockForecastChart {
         ctx.stroke();
 
         // Tooltip Card
-        const tipW = histErr ? 242 : 170;
-        const tipH = histErr ? 150 : 68;
+        const nearEvent = this.visibility.events
+          ? eventByAbsIdx.get(absIdx) || eventByAbsIdx.get(absIdx - 1) || eventByAbsIdx.get(absIdx + 1)
+          : null;
+        const extraEvH = nearEvent ? 26 : 0;
+        const tipW = histErr ? 248 : nearEvent ? 236 : 170;
+        const tipH = (histErr ? 150 : 68) + extraEvH;
         const tipX = cx + 14 + tipW > pad.left + plotW ? cx - tipW - 14 : cx + 14;
         const tipY = Math.max(priceTop + 4, Math.min(priceBottom - tipH - 4, cyAct - tipH / 2));
 
@@ -906,6 +993,33 @@ export class StockForecastChart {
           ctx.font = '500 10px "JetBrains Mono", monospace';
           ctx.fillStyle = '#7c8ea8';
           ctx.fillText(`H $${b.high.toFixed(2)}  L $${b.low.toFixed(2)}`, tipX + 10, tipY + 56);
+        }
+
+        if (nearEvent) {
+          const evLineY = tipY + tipH - 10;
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(tipX + 10, evLineY - 14);
+          ctx.lineTo(tipX + tipW - 10, evLineY - 14);
+          ctx.stroke();
+
+          const evCol = nearEvent.manual
+            ? '#d8b4fe'
+            : nearEvent.sentiment > 0.1
+            ? '#34d399'
+            : nearEvent.sentiment < -0.1
+            ? '#fda4af'
+            : '#7dd3fc';
+          const prefix = nearEvent.manual ? 'SIM: ' : `${nearEvent.category}: `;
+          const maxChars = Math.max(20, Math.floor((tipW - 22) / 5.9));
+          const rawStr = `${prefix}${nearEvent.title}`;
+          const trunc = rawStr.length > maxChars ? `${rawStr.slice(0, maxChars - 1)}…` : rawStr;
+
+          ctx.textAlign = 'left';
+          ctx.font = '600 9.5px "Inter", sans-serif';
+          ctx.fillStyle = evCol;
+          ctx.fillText(trunc, tipX + 10, evLineY);
         }
       } else if (hoverSlot > nowSlot && ensembleForecast) {
         const stepOffset = hoverSlot - nowSlot;

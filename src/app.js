@@ -24,7 +24,16 @@ import {
 } from './quantmath.js';
 import { fetchIntradayBars } from './data.js';
 import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js';
+import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt } from './events.js';
 import { StockForecastChart } from './chart.js';
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
 
 const HORIZON_KEYS = ['5m', '15m', '30m', '60m', 'eod'];
 const HORIZON_LABELS = {
@@ -173,6 +182,13 @@ class StockPredictorApp {
     this.benchByTime = new Map();
     this.statArbLoaded = false;
 
+    this.tickerEvents = [];
+    this.manualEventsByTicker = new Map();
+    this.companyName = '';
+    this.earningsDate = null;
+    this.daysToEarnings = null;
+    this.lastEventPulse = { intensity: 0, sentiment: 0, activeCount: 0, earningsProximityBoost: 0, latestEvent: null };
+
     this.predictions = [];
     this.regimeShiftIndices = [];
     this.scoredMarkers = [];
@@ -271,6 +287,57 @@ class StockPredictorApp {
     if (scanArbBtn) {
       scanArbBtn.addEventListener('click', () => {
         this.refreshStatArb(true);
+      });
+    }
+
+    // Catalyst Simulator form & clear button
+    const addEventForm = document.getElementById('addEventForm');
+    if (addEventForm) {
+      addEventForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const lastBar = this.visibleBars[this.visibleBars.length - 1];
+        if (!lastBar) return;
+        const titleInput = document.getElementById('eventTitleInput');
+        const catSelect = document.getElementById('eventCategorySelect');
+        const sentSelect = document.getElementById('eventSentimentSelect');
+        const category = catSelect?.value || 'EARNINGS';
+        const sentiment = Number(sentSelect?.value ?? 0.85);
+        const rawTitle = (titleInput?.value || '').trim();
+        const dirWord = sentiment > 0.1 ? 'bullish' : sentiment < -0.1 ? 'bearish' : 'high-vol';
+        const title = rawTitle || `${this.activeTicker} simulated ${category.toLowerCase()} shock (${dirWord})`;
+
+        const scored = scoreHeadline(
+          {
+            title,
+            category,
+            sentiment,
+            impact: 0.95,
+            time: lastBar.time,
+            manual: true,
+          },
+          this.activeTicker,
+          this.companyName
+        );
+        const existing = this.manualEventsByTicker.get(this.activeTicker) || [];
+        existing.unshift(scored);
+        this.manualEventsByTicker.set(this.activeTicker, existing);
+        if (titleInput) titleInput.value = '';
+
+        this.recomputeWithIndicator(
+          'Recomputing with catalyst…',
+          `Injected ${category} event (${sentiment >= 0 ? '+' : ''}${sentiment.toFixed(2)}) into BOCPD & forecasts`
+        );
+      });
+    }
+
+    const clearSimEventsBtn = document.getElementById('clearSimEventsBtn');
+    if (clearSimEventsBtn) {
+      clearSimEventsBtn.addEventListener('click', () => {
+        this.manualEventsByTicker.delete(this.activeTicker);
+        this.recomputeWithIndicator(
+          'Recomputing predictions…',
+          'Cleared simulated catalysts & restored live event baseline'
+        );
       });
     }
 
@@ -493,9 +560,10 @@ class StockPredictorApp {
       const benchSym = symbol === 'QQQ' ? 'SPY' : 'QQQ';
       this.benchSymbol = benchSym;
 
-      const [data, benchData] = await Promise.all([
+      const [data, benchData, eventsData] = await Promise.all([
         fetchIntradayBars(symbol, customProxy),
         fetchCachedBars(benchSym, customProxy).catch(() => null),
+        fetchTickerEvents(symbol, customProxy).catch(() => null),
       ]);
       if (seq !== this.loadSeq) return; // ignore stale fetch from an earlier ticker click
 
@@ -504,6 +572,10 @@ class StockPredictorApp {
       this.dataSource = data.source || '';
       this.benchBars = benchData?.bars || [];
       this.benchByTime = new Map(this.benchBars.map((b) => [b.time, b]));
+      this.tickerEvents = eventsData?.events || [];
+      this.companyName = eventsData?.companyName || symbol;
+      this.earningsDate = eventsData?.earningsDate || null;
+      this.daysToEarnings = eventsData?.daysToEarnings ?? null;
 
       // Keep up to the most recent 320 bars so BOCPD & scoring stay fast and responsive
       this.allBars = data.bars.length > 320 ? data.bars.slice(-320) : data.bars;
@@ -580,6 +652,8 @@ class StockPredictorApp {
     let latestState = null;
     let latestVolScale = 1.0;
     let prevBenchClose = null;
+    const activeEvents = this.getAllActiveEvents();
+    let latestEventPulse = { intensity: 0, sentiment: 0, activeCount: 0, earningsProximityBoost: 0, latestEvent: null };
 
     for (let i = 0; i < this.visibleBars.length; i++) {
       const bar = this.visibleBars[i];
@@ -589,9 +663,12 @@ class StockPredictorApp {
 
       if (i > 0) {
         const logRet = Math.log(bar.close / this.visibleBars[i - 1].close);
+        latestEventPulse = evaluateEventPulseAt(bar.time, activeEvents, this.daysToEarnings);
         latestState = this.bocpd.update(logRet, {
           relVol: flow.relVol,
           orderFlow: flow.pressure,
+          eventIntensity: latestEventPulse.intensity,
+          eventSentiment: latestEventPulse.sentiment,
         });
         this.ar1.update(logRet);
         this.ouGarch.update(bar.close, logRet);
@@ -622,7 +699,32 @@ class StockPredictorApp {
       }
     }
 
+    this.lastEventPulse = latestEventPulse;
     this.renderDashboard(latestState, latestVolScale, false);
+  }
+
+  getAllActiveEvents() {
+    const manual = this.manualEventsByTicker.get(this.activeTicker) || [];
+    return [...manual, ...this.tickerEvents].sort((a, b) => b.time - a.time);
+  }
+
+  mapEventsToBars(events) {
+    if (!this.visibleBars.length || !events.length) return [];
+    const firstTime = this.visibleBars[0].time - 5 * 60 * 1000;
+    const lastTime = this.visibleBars[this.visibleBars.length - 1].time + 5 * 60 * 1000;
+    const mapped = [];
+    for (const ev of events) {
+      if (ev.time < firstTime || ev.time > lastTime) continue;
+      let idx = this.visibleBars.length - 1;
+      for (let i = 0; i < this.visibleBars.length; i++) {
+        if (this.visibleBars[i].time >= ev.time) {
+          idx = i;
+          break;
+        }
+      }
+      mapped.push({ ...ev, barIdx: idx });
+    }
+    return mapped;
   }
 
   recordPredictionsAtBar(barIdx, bar, volScale, predStd = 0.002) {
@@ -775,9 +877,13 @@ class StockPredictorApp {
     const flow = this.orderFlow.update(nextBar);
     this.ema.update(nextBar.close, this.volumeAdaptive ? flow.relVol : 1.0);
     const logRet = Math.log(nextBar.close / prevBar.close);
+    const evPulse = evaluateEventPulseAt(nextBar.time, this.getAllActiveEvents(), this.daysToEarnings);
+    this.lastEventPulse = evPulse;
     const state = this.bocpd.update(logRet, {
       relVol: flow.relVol,
       orderFlow: flow.pressure,
+      eventIntensity: evPulse.intensity,
+      eventSentiment: evPulse.sentiment,
     });
     this.ar1.update(logRet);
     this.ouGarch.update(nextBar.close, logRet);
@@ -954,9 +1060,11 @@ class StockPredictorApp {
 
     const effLambda = latestState.effLambda ?? this.hazardLambda;
     const evWeight = latestState.evidenceWeight ?? 1.0;
+    const evIntNow = latestState.eventIntensity ?? 0;
+    const evHazardSuffix = evIntNow > 0.05 ? ` · Event ×${(1 + 0.85 * evIntNow).toFixed(2)}` : '';
     document.getElementById('adaptiveHazardNote').textContent = this.volumeAdaptive
-      ? `Eff. λ ${effLambda.toFixed(1)}b · Vol weight ${evWeight.toFixed(2)}×`
-      : `Fixed λ ${this.hazardLambda}b · Price-only mode`;
+      ? `Eff. λ ${effLambda.toFixed(1)}b · Vol ${evWeight.toFixed(2)}×${evHazardSuffix}`
+      : `Fixed λ ${this.hazardLambda}b · Price-only${evHazardSuffix}`;
 
     // 4. Order Flow & Relative Volume KPI
     const flow = this.orderFlow.latest;
@@ -1176,9 +1284,11 @@ class StockPredictorApp {
     // Update Quant Risk, Regime & Statistical Significance Diagnostics (Levels 2, 5, 8, 10)
     this.renderQuantDiagnostics(ouGarchFc, filteredErrors, startIdx);
 
-    // Accuracy Scorecard & Live Ledger
+    // Accuracy Scorecard, Live Ledger & News/Catalysts Feed
     this.renderScorecard(activeHorizonWeights, windowWinnerModel);
     this.renderLedger();
+    const allEvents = this.getAllActiveEvents();
+    this.renderEventsPanel(lastBar.time, allEvents);
 
     // Chart
     this.chart.render({
@@ -1192,6 +1302,7 @@ class StockPredictorApp {
       marketBetaForecast: marketBetaFc,
       ensembleForecast: ensembleFc,
       regimeShiftIndices: this.regimeShiftIndices,
+      chartEvents: this.mapEventsToBars(allEvents),
       scoredMarkers: horizonScoredMarkers,
       historicalErrors: filteredErrors,
       errorHorizonKey: this.errorHorizonKey,
@@ -1673,6 +1784,129 @@ class StockPredictorApp {
     }
   }
 
+  renderEventsPanel(refTimeMs, allEvents = []) {
+    const headerEarn = document.getElementById('earningsBadge');
+    const panelEarn = document.getElementById('panelEarningsBadge');
+    const pulseBadge = document.getElementById('eventPulseBadge');
+    const clearBtn = document.getElementById('clearSimEventsBtn');
+    const listEl = document.getElementById('eventsFeedList');
+
+    // Earnings countdown badges
+    if (this.earningsDate) {
+      const d = this.daysToEarnings;
+      const daysTag = typeof d === 'number' && d >= 0 && d <= 90 ? ` (${d === 0 ? 'Today' : `${d}d`})` : '';
+      const earnText = `Earnings: ${this.earningsDate}${daysTag}`;
+      const earnCls = typeof d === 'number' && d >= -1 && d <= 3 ? 'badge warn' : 'badge info';
+      if (headerEarn) {
+        headerEarn.textContent = earnText;
+        headerEarn.className = `${earnCls} earnings-pill`;
+        headerEarn.hidden = false;
+      }
+      if (panelEarn) {
+        panelEarn.textContent = earnText;
+        panelEarn.className = earnCls;
+      }
+    } else {
+      if (headerEarn) headerEarn.hidden = true;
+      if (panelEarn) {
+        panelEarn.textContent = 'Earnings: Unscheduled';
+        panelEarn.className = 'badge neutral';
+      }
+    }
+
+    // Active causal event pulse summary
+    const pulse = evaluateEventPulseAt(refTimeMs, allEvents, this.daysToEarnings);
+    if (pulseBadge) {
+      if (pulse.intensity > 0.05) {
+        const coneMult = (1 + 0.30 * Math.min(1.5, pulse.intensity)).toFixed(2);
+        const dirLabel =
+          pulse.sentiment > 0.12 ? 'Bullish' : pulse.sentiment < -0.12 ? 'Bearish' : 'Vol Shock';
+        const cls =
+          pulse.sentiment > 0.12 ? 'up' : pulse.sentiment < -0.12 ? 'down' : 'warn';
+        pulseBadge.textContent = `Pulse: ${dirLabel} (${pulse.sentiment >= 0 ? '+' : ''}${pulse.sentiment.toFixed(2)}) · Cone ×${coneMult}`;
+        pulseBadge.className = `badge ${cls}`;
+      } else {
+        pulseBadge.textContent = 'Quiet News · Cone ×1.00';
+        pulseBadge.className = 'badge neutral';
+      }
+    }
+
+    // Toggle Clear Sim button
+    const manualList = this.manualEventsByTicker.get(this.activeTicker) || [];
+    if (clearBtn) {
+      clearBtn.hidden = manualList.length === 0;
+    }
+
+    // Render feed rows
+    if (!listEl) return;
+    if (!allEvents.length) {
+      listEl.innerHTML = `<div class="events-empty">No recent headlines found for ${escapeHtml(this.activeTicker)}. Use <strong>+ Inject Event</strong> above to test a breaking catalyst.</div>`;
+      return;
+    }
+
+    const maxAgeMs = 6 * 60 * 60 * 1000;
+    listEl.innerHTML = '';
+    for (const ev of allEvents.slice(0, 14)) {
+      const ageMs = refTimeMs - ev.time;
+      const isCausalActive = ageMs >= 0 && ageMs <= maxAgeMs;
+      const row = document.createElement('div');
+      row.className = `event-row${ev.manual ? ' is-manual' : isCausalActive ? ' is-active' : ''}`;
+
+      const timeStr = new Date(ev.time).toLocaleString([], {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
+      const safeTitle = escapeHtml(ev.title);
+      const safePub = escapeHtml(ev.publisher);
+      const safeLink =
+        typeof ev.link === 'string' && /^https?:\/\//i.test(ev.link) ? ev.link : '';
+      const titleHtml = safeLink
+        ? `<a class="event-title-link" href="${escapeHtml(safeLink)}" target="_blank" rel="noopener noreferrer">${safeTitle}</a>`
+        : `<span class="event-title-link">${safeTitle}</span>`;
+
+      const catCls = ev.manual
+        ? 'cat-manual'
+        : ev.category === 'EARNINGS'
+        ? 'cat-earnings'
+        : 'cat-chip';
+      const sentCls = ev.sentiment > 0.12 ? 'up' : ev.sentiment < -0.12 ? 'down' : 'neutral';
+      const sentTxt =
+        ev.sentiment > 0.12
+          ? `+${ev.sentiment.toFixed(2)} Bull`
+          : ev.sentiment < -0.12
+          ? `${ev.sentiment.toFixed(2)} Bear`
+          : 'Neutral';
+
+      const statusChip = ev.manual
+        ? '<span class="badge cat-manual">SIMULATED</span>'
+        : isCausalActive
+        ? '<span class="badge info">ACTIVE</span>'
+        : '';
+
+      row.innerHTML = `
+        <div class="event-main">
+          ${titleHtml}
+          <div class="event-meta">
+            <span>${timeStr}</span>
+            <span>·</span>
+            <span>${safePub}</span>
+            <span>·</span>
+            <span>Impact ${Math.round(ev.impact * 100)}%</span>
+          </div>
+        </div>
+        <div class="event-chips">
+          ${statusChip}
+          <span class="badge ${catCls}">${escapeHtml(ev.category)}</span>
+          <span class="badge ${sentCls}">${sentTxt}</span>
+        </div>
+      `;
+      listEl.appendChild(row);
+    }
+  }
+
   renderLedger() {
     const tbody = document.getElementById('ledgerBody');
     tbody.innerHTML = '';
@@ -1759,6 +1993,129 @@ class StockPredictorApp {
         <td>${statusBadge}</td>
       `;
       tbody.appendChild(tr);
+    }
+  }
+
+  renderEventsPanel(refTimeMs, allEvents = []) {
+    const headerEarn = document.getElementById('earningsBadge');
+    const panelEarn = document.getElementById('panelEarningsBadge');
+    const pulseBadge = document.getElementById('eventPulseBadge');
+    const clearBtn = document.getElementById('clearSimEventsBtn');
+    const listEl = document.getElementById('eventsFeedList');
+
+    // Earnings countdown badges
+    if (this.earningsDate) {
+      const d = this.daysToEarnings;
+      const daysTag = typeof d === 'number' && d >= 0 && d <= 90 ? ` (${d === 0 ? 'Today' : `${d}d`})` : '';
+      const earnText = `Earnings: ${this.earningsDate}${daysTag}`;
+      const earnCls = typeof d === 'number' && d >= -1 && d <= 3 ? 'badge warn' : 'badge info';
+      if (headerEarn) {
+        headerEarn.textContent = earnText;
+        headerEarn.className = `${earnCls} earnings-pill`;
+        headerEarn.hidden = false;
+      }
+      if (panelEarn) {
+        panelEarn.textContent = earnText;
+        panelEarn.className = earnCls;
+      }
+    } else {
+      if (headerEarn) headerEarn.hidden = true;
+      if (panelEarn) {
+        panelEarn.textContent = 'Earnings: Unscheduled';
+        panelEarn.className = 'badge neutral';
+      }
+    }
+
+    // Active causal event pulse summary
+    const pulse = evaluateEventPulseAt(refTimeMs, allEvents, this.daysToEarnings);
+    if (pulseBadge) {
+      if (pulse.intensity > 0.05) {
+        const coneMult = (1 + 0.30 * Math.min(1.5, pulse.intensity)).toFixed(2);
+        const dirLabel =
+          pulse.sentiment > 0.12 ? 'Bullish' : pulse.sentiment < -0.12 ? 'Bearish' : 'Vol Shock';
+        const cls =
+          pulse.sentiment > 0.12 ? 'up' : pulse.sentiment < -0.12 ? 'down' : 'warn';
+        pulseBadge.textContent = `Pulse: ${dirLabel} (${pulse.sentiment >= 0 ? '+' : ''}${pulse.sentiment.toFixed(2)}) · Cone ×${coneMult}`;
+        pulseBadge.className = `badge ${cls}`;
+      } else {
+        pulseBadge.textContent = 'Quiet News · Cone ×1.00';
+        pulseBadge.className = 'badge neutral';
+      }
+    }
+
+    // Toggle Clear Sim button
+    const manualList = this.manualEventsByTicker.get(this.activeTicker) || [];
+    if (clearBtn) {
+      clearBtn.hidden = manualList.length === 0;
+    }
+
+    // Render feed rows
+    if (!listEl) return;
+    if (!allEvents.length) {
+      listEl.innerHTML = `<div class="events-empty">No recent headlines found for ${escapeHtml(this.activeTicker)}. Use <strong>+ Inject Event</strong> above to test a breaking catalyst.</div>`;
+      return;
+    }
+
+    const maxAgeMs = 6 * 60 * 60 * 1000;
+    listEl.innerHTML = '';
+    for (const ev of allEvents.slice(0, 14)) {
+      const ageMs = refTimeMs - ev.time;
+      const isCausalActive = ageMs >= 0 && ageMs <= maxAgeMs;
+      const row = document.createElement('div');
+      row.className = `event-row${ev.manual ? ' is-manual' : isCausalActive ? ' is-active' : ''}`;
+
+      const timeStr = new Date(ev.time).toLocaleString([], {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
+      const safeTitle = escapeHtml(ev.title);
+      const safePub = escapeHtml(ev.publisher);
+      const safeLink =
+        typeof ev.link === 'string' && /^https?:\/\//i.test(ev.link) ? ev.link : '';
+      const titleHtml = safeLink
+        ? `<a class="event-title-link" href="${escapeHtml(safeLink)}" target="_blank" rel="noopener noreferrer">${safeTitle}</a>`
+        : `<span class="event-title-link">${safeTitle}</span>`;
+
+      const catCls = ev.manual
+        ? 'cat-manual'
+        : ev.category === 'EARNINGS'
+        ? 'cat-earnings'
+        : 'cat-chip';
+      const sentCls = ev.sentiment > 0.12 ? 'up' : ev.sentiment < -0.12 ? 'down' : 'neutral';
+      const sentTxt =
+        ev.sentiment > 0.12
+          ? `+${ev.sentiment.toFixed(2)} Bull`
+          : ev.sentiment < -0.12
+          ? `${ev.sentiment.toFixed(2)} Bear`
+          : 'Neutral';
+
+      const statusChip = ev.manual
+        ? '<span class="badge cat-manual">SIMULATED</span>'
+        : isCausalActive
+        ? '<span class="badge info">ACTIVE</span>'
+        : '';
+
+      row.innerHTML = `
+        <div class="event-main">
+          ${titleHtml}
+          <div class="event-meta">
+            <span>${timeStr}</span>
+            <span>·</span>
+            <span>${safePub}</span>
+            <span>·</span>
+            <span>Impact ${Math.round(ev.impact * 100)}%</span>
+          </div>
+        </div>
+        <div class="event-chips">
+          ${statusChip}
+          <span class="badge ${catCls}">${escapeHtml(ev.category)}</span>
+          <span class="badge ${sentCls}">${sentTxt}</span>
+        </div>
+      `;
+      listEl.appendChild(row);
     }
   }
 

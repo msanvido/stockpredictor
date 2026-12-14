@@ -29,6 +29,9 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/chart":
             self.handle_chart_proxy(parsed.query)
             return
+        if parsed.path == "/api/events":
+            self.handle_events_proxy(parsed.query)
+            return
         super().do_GET()
 
     def handle_chart_proxy(self, query_string: str):
@@ -77,6 +80,66 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
                 last_err = str(exc)
 
         self._send_json(502, {"error": f"Failed to fetch Yahoo Finance data: {last_err}"})
+
+    def handle_events_proxy(self, query_string: str):
+        params = urllib.parse.parse_qs(query_string)
+        symbol = (params.get("symbol", [""])[0] or "").strip().upper()
+        if not symbol or not SYMBOL_RE.match(symbol):
+            self._send_json(400, {"error": "Invalid or missing ticker symbol"})
+            return
+
+        encoded_sym = urllib.parse.quote(symbol, safe="")
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+        }
+
+        news_items = []
+        company_name = symbol
+        try:
+            url = f"https://query1.finance.yahoo.com/v1/finance/search?q={encoded_sym}&newsCount=16&quotesCount=1"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                quotes = data.get("quotes") or []
+                if quotes and quotes[0].get("shortname"):
+                    company_name = quotes[0]["shortname"]
+                for n in data.get("news") or []:
+                    pub_ts = n.get("providerPublishTime")
+                    if not pub_ts or not n.get("title"):
+                        continue
+                    news_items.append({
+                        "id": n.get("uuid") or f"{pub_ts}-{len(news_items)}",
+                        "time": int(pub_ts) * 1000,
+                        "title": n.get("title", ""),
+                        "publisher": n.get("publisher", ""),
+                        "link": n.get("link", ""),
+                        "relatedTickers": n.get("relatedTickers") or [],
+                    })
+        except Exception:
+            pass
+
+        earnings_date_str = None
+        try:
+            e_url = f"https://api.nasdaq.com/api/analyst/{encoded_sym}/earnings-date"
+            req = urllib.request.Request(e_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                edata = json.loads(resp.read().decode("utf-8", errors="replace"))
+                ann = (edata.get("data") or {}).get("announcement") or ""
+                # Format: "Earnings announcement* for META: Jan 27, 2027"
+                if ":" in ann:
+                    date_part = ann.split(":", 1)[1].strip()
+                    if date_part:
+                        earnings_date_str = date_part
+        except Exception:
+            pass
+
+        self._send_json(200, {
+            "symbol": symbol,
+            "companyName": company_name,
+            "earningsDate": earnings_date_str,
+            "news": news_items,
+        })
 
     def _send_json(self, status: int, payload: dict):
         body = json.dumps(payload).encode("utf-8")
