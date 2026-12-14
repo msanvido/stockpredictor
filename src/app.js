@@ -180,6 +180,7 @@ class StockPredictorApp {
     this.replayIntervalMs = 1200;
     this.errorHorizonKey = '15m'; // default +15m for historical error overlay & sub-chart
     this.ledgerHorizonFilter = 'all'; // 'all' | '5m' | '15m' | '30m' | '60m' | 'eod'
+    this.ledgerModelFilter = 'Ensemble'; // 'Ensemble' | 'BOCPD' | 'OrderFlow' | ... | 'all'
     this.sideFilter = 'both'; // 'both' | 'long' | 'short'
     this.allBars = [];
     this.visibleBars = [];
@@ -445,6 +446,17 @@ class StockPredictorApp {
         const btn = e.target.closest('[data-horizon]');
         if (!btn) return;
         this.selectErrorHorizon(btn.dataset.horizon);
+      });
+    }
+
+    // Ledger Model Filter dropdown (Ensemble / BOCPD / OrderFlow / ... / All Models)
+    const ledgerModelSelect = document.getElementById('ledgerModelSelect');
+    if (ledgerModelSelect) {
+      ledgerModelSelect.addEventListener('change', (e) => {
+        const model = e.target.value;
+        if (!model || model === this.ledgerModelFilter) return;
+        this.ledgerModelFilter = model;
+        this.renderLedger();
       });
     }
 
@@ -1867,326 +1879,63 @@ class StockPredictorApp {
     }
   }
 
-  renderEventsPanel(refTimeMs, allEvents = []) {
-    const headerEarn = document.getElementById('earningsBadge');
-    const panelEarn = document.getElementById('panelEarningsBadge');
-    const pulseBadge = document.getElementById('eventPulseBadge');
-    const corpStrip = document.getElementById('corpActionsStrip');
-    const clearBtn = document.getElementById('clearSimEventsBtn');
-    const countNote = document.getElementById('eventsCountNote');
-    const listEl = document.getElementById('eventsFeedList');
-
-    // Earnings countdown badges (supports Today · After Hours / Pre-Market + EPS forecast)
-    const eInfo = this.earningsInfo;
-    if (this.earningsDate) {
-      const d = this.daysToEarnings;
-      const timingTag = eInfo?.timing ? ` · ${eInfo.timing}` : '';
-      let earnText;
-      if (d === 0) {
-        earnText = `Earnings: TODAY${timingTag}${eInfo?.epsForecast ? ` · Est ${eInfo.epsForecast}` : ''}`;
-      } else if (d === 1) {
-        earnText = `Earnings: Tomorrow${timingTag} (${this.earningsDate})`;
-      } else if (d === -1) {
-        earnText = `Earnings: Yesterday${timingTag} (${this.earningsDate})`;
-      } else {
-        const daysTag = typeof d === 'number' && d > 1 && d <= 90 ? ` (${d}d)` : '';
-        earnText = `Earnings: ${this.earningsDate}${daysTag}`;
-      }
-      const earnCls = typeof d === 'number' && d >= -1 && d <= 3 ? 'badge warn' : 'badge info';
-      if (headerEarn) {
-        headerEarn.textContent = earnText;
-        headerEarn.className = `${earnCls} earnings-pill`;
-        headerEarn.hidden = false;
-      }
-      if (panelEarn) {
-        panelEarn.textContent = earnText;
-        panelEarn.className = earnCls;
-      }
-    } else {
-      if (headerEarn) headerEarn.hidden = true;
-      if (panelEarn) {
-        panelEarn.textContent = 'Earnings: Unscheduled';
-        panelEarn.className = 'badge neutral';
-      }
-    }
-
-    // Corporate Actions Summary Strip (Earnings · Dividends · Splits/Actions)
-    if (corpStrip) {
-      if (this.eventsUnavailable && !this.earningsDate && !this.dividendInfo && !this.corporateActions.length) {
-        if (panelEarn) {
-          panelEarn.textContent = 'Live Proxy Needed';
-          panelEarn.className = 'badge warn';
-        }
-        corpStrip.innerHTML = `
-          <div class="corp-card is-imminent" style="grid-column: 1 / -1;">
-            <span class="corp-label">Live Events Unavailable on Static Host <span class="badge warn">CORS BLOCKED</span></span>
-            <span class="corp-val">Public CORS proxies blocked Yahoo/Nasdaq requests from this browser</span>
-            <span class="corp-sub">Run <code>python3 server.py</code> locally and open <strong>http://localhost:8080</strong> for full live Yahoo Finance + Nasdaq earnings, dividends, splits &amp; analyst feeds (or enter a custom CORS proxy under Proxy settings).</span>
-          </div>
-        `;
-      } else {
-        const d = this.daysToEarnings;
-        const isImminent = typeof d === 'number' && d >= -1 && d <= 2;
-        let earnVal = 'Unscheduled';
-        let earnSub = 'No upcoming date reported yet';
-        if (this.earningsDate) {
-          const timingStr = eInfo?.timing ? ` · ${escapeHtml(eInfo.timing)}` : '';
-          const estFlag = eInfo?.isEstimate ? ' (Est)' : '';
-          const dayStr = d === 0 ? 'TODAY' : d === 1 ? 'Tomorrow' : typeof d === 'number' && d > 1 ? `in ${d}d` : '';
-          earnVal = `${escapeHtml(this.earningsDate)}${estFlag}${timingStr}`;
-          const bits = [];
-          if (dayStr) bits.push(dayStr);
-          if (eInfo?.epsForecast) bits.push(`EPS Est ${escapeHtml(eInfo.epsForecast)}`);
-          if (eInfo?.revenueForecast) bits.push(`Rev ${escapeHtml(eInfo.revenueForecast)}`);
-          if (eInfo?.lastSurprise?.surprisePct) {
-            bits.push(`Last Qtr ${escapeHtml(eInfo.lastSurprise.surprisePct)}`);
-          } else if (eInfo?.lastYearEps) {
-            bits.push(`Prior Yr ${escapeHtml(eInfo.lastYearEps)}`);
-          }
-          if (isImminent) bits.push('Pre-earnings vol boost active');
-          earnSub = bits.join(' · ') || 'Scheduled report';
-        }
-
-        const div = this.dividendInfo;
-        let divVal = 'No Cash Dividend';
-        let divSub = 'No distributions in last 5 years';
-        if (div && (div.annualized || div.exDividendDate || div.lastAmount)) {
-          const annPart = div.annualized ? `${escapeHtml(div.annualized)}/yr` : '';
-          const yldPart = div.yieldPct ? `${escapeHtml(div.yieldPct)} yield` : '';
-          divVal = [annPart, yldPart].filter(Boolean).join(' · ') || `$${Number(div.lastAmount || 0).toFixed(2)}/sh`;
-          const dbits = [];
-          if (div.exDividendDate) dbits.push(`Ex-Div ${escapeHtml(div.exDividendDate)}`);
-          if (div.lastAmount) dbits.push(`$${Number(div.lastAmount).toFixed(2)}/sh`);
-          if (div.frequency) dbits.push(escapeHtml(div.frequency));
-          if (div.paymentDate) dbits.push(`Pay ${escapeHtml(div.paymentDate)}`);
-          divSub = dbits.join(' · ');
-        }
-
-        const splits = this.corporateActions.filter((a) => a.category === 'SPLIT');
-        const capGains = this.corporateActions.filter((a) => a.category === 'CAPGAIN');
-        const analystActs = this.corporateActions.filter((a) => a.category === 'ANALYST');
-        const divCount = this.corporateActions.filter((a) => a.category === 'DIVIDEND').length;
-        let actVal = 'No Recent Splits';
-        let actSub = divCount > 0 ? `${divCount} dividend ex-dates recorded (5y)` : 'No splits or capital gains (5y)';
-        if (splits.length > 0) {
-          const latestSp = splits[0];
-          const spDate = new Date(latestSp.time).toLocaleDateString([], {
-            month: 'short',
-            day: 'numeric',
-            year: 'numeric',
-          });
-          actVal = `${latestSp.upcoming ? 'Upcoming ' : ''}${escapeHtml(latestSp.ratio || '')} Split`;
-          actSub = `${latestSp.upcoming ? 'Exec' : 'Effective'} ${spDate}${analystActs.length ? ` · ${analystActs.length} recent analyst calls` : divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
-        } else if (analystActs.length > 0) {
-          const latestA = analystActs[0];
-          actVal = escapeHtml(latestA.title);
-          actSub = `${analystActs.length} Wall St rating update${analystActs.length === 1 ? '' : 's'} (90d)${divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
-        } else if (capGains.length > 0) {
-          const cg = capGains[0];
-          actVal = `Cap Gain $${Number(cg.amount || 0).toFixed(2)}`;
-          actSub = `${capGains.length} distribution(s) in 5y`;
-        }
-
-        corpStrip.innerHTML = `
-          <div class="corp-card${isImminent ? ' is-imminent' : ''}">
-            <span class="corp-label">Next Earnings ${isImminent ? '<span class="badge warn">LIVE CATALYST</span>' : ''}</span>
-            <span class="corp-val">${earnVal}</span>
-            <span class="corp-sub">${earnSub}</span>
-          </div>
-          <div class="corp-card">
-            <span class="corp-label">Dividends</span>
-            <span class="corp-val">${divVal}</span>
-            <span class="corp-sub">${divSub}</span>
-          </div>
-          <div class="corp-card">
-            <span class="corp-label">Splits &amp; Corp Actions</span>
-            <span class="corp-val">${actVal}</span>
-            <span class="corp-sub">${actSub}</span>
-          </div>
-        `;
-      }
-    }
-
-    // Active causal event pulse summary
-    const pulse = evaluateEventPulseAt(refTimeMs, allEvents, this.daysToEarnings);
-    if (pulseBadge) {
-      if (pulse.intensity > 0.05) {
-        const coneMult = (1 + 0.30 * Math.min(1.5, pulse.intensity)).toFixed(2);
-        const dirLabel =
-          pulse.sentiment > 0.12 ? 'Bullish' : pulse.sentiment < -0.12 ? 'Bearish' : 'Vol Shock';
-        const cls =
-          pulse.sentiment > 0.12 ? 'up' : pulse.sentiment < -0.12 ? 'down' : 'warn';
-        pulseBadge.textContent = `Pulse: ${dirLabel} (${pulse.sentiment >= 0 ? '+' : ''}${pulse.sentiment.toFixed(2)}) · Cone ×${coneMult}`;
-        pulseBadge.className = `badge ${cls}`;
-      } else {
-        pulseBadge.textContent = 'Quiet News · Cone ×1.00';
-        pulseBadge.className = 'badge neutral';
-      }
-    }
-
-    // Toggle Clear Sim button
-    const manualList = this.manualEventsByTicker.get(this.activeTicker) || [];
-    if (clearBtn) {
-      clearBtn.hidden = manualList.length === 0;
-    }
-
-    // Build filtered feed list
-    if (!listEl) return;
-    const earningsEventRow = this.earningsDate
-      ? {
-          id: 'scheduled-earnings',
-          time: this.earningsInfo?.isoDate
-            ? Date.parse(`${this.earningsInfo.isoDate}T16:00:00Z`)
-            : Date.parse(this.earningsDate) || refTimeMs,
-          displayDate: this.earningsDate,
-          title: `${this.activeTicker} Earnings Release${this.earningsInfo?.timing ? ` (${this.earningsInfo.timing})` : ''}${this.earningsInfo?.epsForecast ? ` · EPS Est ${this.earningsInfo.epsForecast}` : ''}${this.earningsInfo?.revenueForecast ? ` · Rev ${this.earningsInfo.revenueForecast}` : ''}`,
-          publisher: this.earningsInfo?.source || 'Earnings Schedule',
-          category: 'EARNINGS',
-          impact: 0.95,
-          sentiment: 0,
-          isCorpAction: true,
-          upcoming: (this.daysToEarnings ?? 1) >= 0,
-        }
-      : null;
-
-    let displayItems = [];
-    if (this.eventsFilter === 'corp') {
-      displayItems = [...this.corporateActions];
-      if (earningsEventRow) displayItems.unshift(earningsEventRow);
-    } else if (this.eventsFilter === 'news') {
-      displayItems = allEvents.filter((ev) => !ev.isCorpAction);
-    } else {
-      // 'all': pin scheduled Earnings at the very top so it is never buried under headlines,
-      // followed by simulated/live headlines and top corporate actions
-      const seen = new Set(allEvents.map((e) => e.id));
-      const extraCorp = this.corporateActions.filter((a) => !seen.has(a.id)).slice(0, 4);
-      displayItems = [
-        ...(earningsEventRow ? [earningsEventRow] : []),
-        ...allEvents,
-        ...extraCorp,
-      ];
-    }
-
-    if (countNote) {
-      countNote.textContent = `${displayItems.length} item${displayItems.length === 1 ? '' : 's'}`;
-    }
-
-    if (!displayItems.length) {
-      listEl.innerHTML = `<div class="events-empty">No ${this.eventsFilter === 'corp' ? 'dividends or splits' : 'recent headlines'} found for ${escapeHtml(this.activeTicker)}. Use <strong>+ Inject Event</strong> above to test a catalyst.</div>`;
-      return;
-    }
-
-    const maxAgeMs = 6 * 60 * 60 * 1000;
-    listEl.innerHTML = '';
-    for (const ev of displayItems.slice(0, 16)) {
-      const ageMs = refTimeMs - ev.time;
-      const isCausalActive = ageMs >= 0 && ageMs <= maxAgeMs;
-      const row = document.createElement('div');
-      row.className = `event-row${ev.manual ? ' is-manual' : isCausalActive ? ' is-active' : ''}`;
-
-      const timeStr = ev.displayDate
-        ? ev.displayDate
-        : ev.isCorpAction
-        ? new Date(ev.time).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
-        : new Date(ev.time).toLocaleString([], {
-            month: 'short',
-            day: 'numeric',
-            hour: '2-digit',
-            minute: '2-digit',
-          });
-
-      const safeTitle = escapeHtml(ev.title);
-      const safePub = escapeHtml(ev.publisher);
-      const safeLink =
-        typeof ev.link === 'string' && /^https?:\/\//i.test(ev.link) ? ev.link : '';
-      const titleHtml = safeLink
-        ? `<a class="event-title-link" href="${escapeHtml(safeLink)}" target="_blank" rel="noopener noreferrer">${safeTitle}</a>`
-        : `<span class="event-title-link">${safeTitle}</span>`;
-
-      const catCls = ev.manual
-        ? 'cat-manual'
-        : ev.category === 'EARNINGS'
-        ? 'cat-earnings'
-        : ev.category === 'DIVIDEND'
-        ? 'cat-dividend'
-        : ev.category === 'SPLIT'
-        ? 'cat-split'
-        : 'cat-chip';
-      const sentCls = ev.sentiment > 0.12 ? 'up' : ev.sentiment < -0.12 ? 'down' : 'neutral';
-      const sentTxt =
-        ev.isCorpAction && ev.category !== 'ANALYST'
-          ? ev.upcoming
-            ? 'Upcoming'
-            : 'Historical'
-          : ev.sentiment > 0.12
-          ? `+${ev.sentiment.toFixed(2)} Bull`
-          : ev.sentiment < -0.12
-          ? `${ev.sentiment.toFixed(2)} Bear`
-          : 'Neutral';
-
-      const statusChip = ev.manual
-        ? '<span class="badge cat-manual">SIMULATED</span>'
-        : ev.upcoming
-        ? '<span class="badge warn">UPCOMING</span>'
-        : isCausalActive
-        ? '<span class="badge info">ACTIVE</span>'
-        : '';
-
-      row.innerHTML = `
-        <div class="event-main">
-          ${titleHtml}
-          <div class="event-meta">
-            <span>${timeStr}</span>
-            <span>·</span>
-            <span>${safePub}</span>
-            ${ev.isCorpAction ? '' : `<span>·</span><span>Impact ${Math.round(ev.impact * 100)}%</span>`}
-          </div>
-        </div>
-        <div class="event-chips">
-          ${statusChip}
-          <span class="badge ${catCls}">${escapeHtml(ev.category)}</span>
-          <span class="badge ${sentCls}">${sentTxt}</span>
-        </div>
-      `;
-      listEl.appendChild(row);
-    }
-  }
-
   renderLedger() {
     const tbody = document.getElementById('ledgerBody');
+    const subEl = document.getElementById('ledgerSubtitle');
     tbody.innerHTML = '';
 
+    const modelFilter = this.ledgerModelFilter || 'Ensemble';
+    const showModelTag = modelFilter === 'all';
+    if (subEl) {
+      subEl.textContent =
+        modelFilter === 'all'
+          ? 'Active calls + most recently scored outcomes across all models'
+          : `Active calls + most recently scored ${modelFilter} outcomes`;
+    }
+
     const matching = this.predictions.filter((p) => {
-      if (p.model !== 'Ensemble') return false;
+      if (modelFilter !== 'all' && p.model !== modelFilter) return false;
       if (this.ledgerHorizonFilter !== 'all' && p.horizonKey !== this.ledgerHorizonFilter) return false;
       if (this.sideFilter === 'long') return p.predDir === 'UP';
       if (this.sideFilter === 'short') return p.predDir === 'DOWN';
       return true;
     });
 
-    // Latest open (pending) call per horizon at the top, followed by 30 most recently scored calls
-    const latestPendingByHorizon = new Map();
+    // Latest open (pending) call per model/horizon at the top, followed by 30 most recently scored calls
+    const latestPendingByKey = new Map();
     const scored = [];
     for (const p of matching) {
       if (p.outcome) {
         scored.push(p);
       } else if (!p.expired) {
-        latestPendingByHorizon.set(p.horizonKey, p);
+        latestPendingByKey.set(`${p.model}::${p.horizonKey}`, p);
       }
     }
 
-    const activePending = HORIZON_KEYS
-      .map((k) => latestPendingByHorizon.get(k))
-      .filter(Boolean);
+    const activePending = [];
+    if (modelFilter === 'all') {
+      const modelOrder = ['Ensemble', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'MarketBeta', 'EMA+Vol', 'AR(1)'];
+      for (const hKey of HORIZON_KEYS) {
+        for (const mName of modelOrder) {
+          const item = latestPendingByKey.get(`${mName}::${hKey}`);
+          if (item) activePending.push(item);
+        }
+      }
+    } else {
+      for (const hKey of HORIZON_KEYS) {
+        const item = latestPendingByKey.get(`${modelFilter}::${hKey}`);
+        if (item) activePending.push(item);
+      }
+    }
 
     const recentScored = scored
       .sort((a, b) => (b.actualTime ?? b.targetTime) - (a.actualTime ?? a.targetTime) || b.originTime - a.originTime)
-      .slice(0, 30);
+      .slice(0, modelFilter === 'all' ? 40 : 30);
 
-    const rows = [...activePending, ...recentScored];
+    const rows = [...activePending.slice(0, 16), ...recentScored];
 
     if (rows.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-row">No matching predictions recorded yet.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-row">No matching ${escapeHtml(modelFilter === 'all' ? '' : `${modelFilter} `)}predictions recorded yet.</td></tr>`;
       return;
     }
 
@@ -2228,9 +1977,14 @@ class StockPredictorApp {
         ? '<span class="text-up">LONG ▲</span>'
         : '<span class="text-down">SHORT ▼</span>';
 
+      const dotCls = MODEL_COLORS[p.model] || 'price';
+      const horizonCell = showModelTag
+        ? `${p.horizonLabel || `+${p.horizonMin}m`}<span class="ledger-model-tag"><i class="dot ${dotCls}"></i>${escapeHtml(p.model)}</span>`
+        : `${p.horizonLabel || `+${p.horizonMin}m`}`;
+
       tr.innerHTML = `
         <td class="time-range">${madeStr}<span class="time-arrow">→</span>${targetStr}</td>
-        <td>${p.horizonLabel || `+${p.horizonMin}m`}</td>
+        <td>${horizonCell}</td>
         <td>$${p.originPrice.toFixed(2)}</td>
         <td>$${p.predPrice.toFixed(2)} ${sideTag}</td>
         <td>${actualStr}</td>

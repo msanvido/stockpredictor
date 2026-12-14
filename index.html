@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=20261214d" />
+  <link rel="stylesheet" href="styles.css?v=20261214e" />
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
@@ -405,15 +405,28 @@
         <div class="panel-head">
           <div>
             <h3>Live Prediction Ledger</h3>
-            <p class="panel-sub">Active calls + most recently scored Ensemble outcomes</p>
+            <p id="ledgerSubtitle" class="panel-sub">Active calls + most recently scored Ensemble outcomes</p>
           </div>
-          <div class="horizon-pills ledger-pills" id="ledgerHorizonPills" role="group" aria-label="Filter prediction ledger by horizon">
-            <button type="button" class="hp-btn active" data-ledger-horizon="all" aria-pressed="true">All</button>
-            <button type="button" class="hp-btn" data-ledger-horizon="5m" aria-pressed="false">+5m</button>
-            <button type="button" class="hp-btn" data-ledger-horizon="15m" aria-pressed="false">+15m</button>
-            <button type="button" class="hp-btn" data-ledger-horizon="30m" aria-pressed="false">+30m</button>
-            <button type="button" class="hp-btn" data-ledger-horizon="60m" aria-pressed="false">+60m</button>
-            <button type="button" class="hp-btn" data-ledger-horizon="eod" aria-pressed="false">EOD</button>
+          <div class="ledger-controls">
+            <select id="ledgerModelSelect" class="ledger-model-select" aria-label="Filter prediction ledger by model">
+              <option value="Ensemble" selected>Ensemble</option>
+              <option value="BOCPD">BOCPD</option>
+              <option value="OrderFlow">OrderFlow</option>
+              <option value="OU-GARCH">OU-GARCH</option>
+              <option value="RegimeHMM">RegimeHMM</option>
+              <option value="MarketBeta">MarketBeta</option>
+              <option value="EMA+Vol">EMA+Vol</option>
+              <option value="AR(1)">AR(1)</option>
+              <option value="all">All Models</option>
+            </select>
+            <div class="horizon-pills ledger-pills" id="ledgerHorizonPills" role="group" aria-label="Filter prediction ledger by horizon">
+              <button type="button" class="hp-btn active" data-ledger-horizon="all" aria-pressed="true">All</button>
+              <button type="button" class="hp-btn" data-ledger-horizon="5m" aria-pressed="false">+5m</button>
+              <button type="button" class="hp-btn" data-ledger-horizon="15m" aria-pressed="false">+15m</button>
+              <button type="button" class="hp-btn" data-ledger-horizon="30m" aria-pressed="false">+30m</button>
+              <button type="button" class="hp-btn" data-ledger-horizon="60m" aria-pressed="false">+60m</button>
+              <button type="button" class="hp-btn" data-ledger-horizon="eod" aria-pressed="false">EOD</button>
+            </div>
           </div>
         </div>
         <div class="table-scroll">
@@ -532,6 +545,6 @@
     </section>
   </div>
 
-  <script type="module" src="src/app.js?v=20261214d"></script>
+  <script type="module" src="src/app.js?v=20261214e"></script>
 </body>
 </html>
