@@ -66,13 +66,17 @@ async function runUnitTests() {
   const outOver = evaluateDirectionalOutcome(100, 100.5, 101.0);
   const outWrong = evaluateDirectionalOutcome(100, 100.5, 99.5);
   const outFlat = evaluateDirectionalOutcome(100, 100.5, 100.0);
+  const outHold = evaluateDirectionalOutcome(363.11, 363.107, 363.14);
   assert(
     outOver.outcomeType === 'overshoot' &&
       outWrong.outcomeType === 'wrong' &&
       outFlat.outcomeType === 'flat' &&
       outFlat.correct === null &&
+      outHold.outcomeType === 'hold' &&
+      outHold.side === 'HOLD' &&
+      outHold.correct === null &&
       outOver.asymLossPct < outWrong.asymLossPct,
-    'Asymmetric directional outcome classification (overshoot / wrong / flat)'
+    'Asymmetric directional outcome classification (overshoot / wrong / flat / sub-penny HOLD)'
   );
 
   // 3. Causal Event Pulse + Priced-In Attenuation + PEAD
@@ -320,6 +324,28 @@ async function runBrowserTests() {
       `sample: ${oneMinCheck.times.slice(0, 5).join(' | ')}`
     );
 
+    // 2b. Verify zero misleading Entry == Predicted LONG/SHORT rows in Ledger
+    const noEqualDirMismatch = await ev(`(() => {
+      const rows = [...document.querySelectorAll('#ledgerBody tr')];
+      const bad = [];
+      for (const r of rows) {
+        const tds = r.querySelectorAll('td');
+        if (tds.length < 4) continue;
+        const entry = tds[2].textContent.trim();
+        const predCell = tds[3].textContent.trim();
+        const predPrice = predCell.split(/\\s+/)[0];
+        if (entry === predPrice && (predCell.includes('LONG') || predCell.includes('SHORT'))) {
+          bad.push(entry + ' vs ' + predCell);
+        }
+      }
+      return bad;
+    })()`);
+    assert(
+      noEqualDirMismatch.length === 0,
+      'Sub-penny predictions (Entry == Predicted) show HOLD instead of LONG/SHORT',
+      noEqualDirMismatch.length ? noEqualDirMismatch.join(', ') : 'all rows consistent'
+    );
+
     // 3. Verify Ledger Model Filter across all models
     const modelCheck = await ev(`(() => {
       const sel = document.getElementById('ledgerModelSelect');
@@ -401,7 +427,7 @@ async function runBrowserTests() {
     })`);
     await ev(`document.getElementById('playBtn').click()`); // pause
     assert(
-      cd1.startsWith('Next est 00:') && cd1 !== cd2,
+      /^Next est 0[01]:\d{2}$/.test(cd1) && cd1 !== cd2,
       '1-minute Live Poll countdown ticks down smoothly',
       `${cd1} → ${cd2}`
     );

@@ -19,7 +19,7 @@ import {
   hmmFilterStep,
   Z_90,
   calibratedProbUp,
-} from './quantmath.js?v=20261214g';
+} from './quantmath.js?v=20261214k';
 
 export const TRADE_DEADZONE_PCT = 0.05; // 5 bps (0.05%) round-trip spread/slippage deadzone
 
@@ -282,7 +282,10 @@ export function evaluateDirectionalOutcome(originPrice, predPrice, actualPrice) 
   const safeOrigin = Math.max(originPrice, 1e-6);
   const predRet = (predPrice - safeOrigin) / safeOrigin;
   const actualRet = (actualPrice - safeOrigin) / safeOrigin;
-  const dir = predPrice >= originPrice ? 1 : -1;
+  const isPredFlat =
+    Math.abs(predPrice - originPrice) < 0.005 ||
+    Math.round(predPrice * 100) === Math.round(originPrice * 100); // displays as same cent as Entry
+  const dir = isPredFlat ? 0 : predPrice > originPrice ? 1 : -1;
   const directionalEdge = dir * actualRet;
   const absErr = Math.abs(actualRet - predRet);
 
@@ -293,7 +296,11 @@ export function evaluateDirectionalOutcome(originPrice, predPrice, actualPrice) 
   let lossMult = 2.5;
   let correct = false;
 
-  if (isFlat) {
+  if (isPredFlat) {
+    outcomeType = 'hold';
+    lossMult = 1.0;
+    correct = null; // neutral no-trade call when Predicted == Entry (sub-penny)
+  } else if (isFlat) {
     outcomeType = 'flat';
     lossMult = 1.0;
     correct = null; // neutral push — neither win nor loss
@@ -313,7 +320,7 @@ export function evaluateDirectionalOutcome(originPrice, predPrice, actualPrice) 
 
   return {
     dir,
-    side: dir > 0 ? 'LONG' : 'SHORT',
+    side: isPredFlat ? 'HOLD' : dir > 0 ? 'LONG' : 'SHORT',
     predRet,
     actualRet,
     diffDollar: actualPrice - predPrice,
@@ -321,8 +328,8 @@ export function evaluateDirectionalOutcome(originPrice, predPrice, actualPrice) 
     directionalEdgePct: directionalEdge * 100,
     absErrPct: absErr * 100,
     asymLossPct: absErr * lossMult * 100,
-    outcomeType, // 'overshoot' | 'shortfall' | 'flat' | 'wrong'
-    correct, // true | false | null (flat push)
+    outcomeType, // 'overshoot' | 'shortfall' | 'flat' | 'hold' | 'wrong'
+    correct, // true | false | null (flat/hold push)
   };
 }
 

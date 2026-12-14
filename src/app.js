@@ -1,4 +1,4 @@
-import { BOCPDModel } from './bocpd.js?v=20261214g';
+import { BOCPDModel } from './bocpd.js?v=20261214k';
 import {
   EMATrendModel,
   AR1MeanReversionModel,
@@ -11,7 +11,7 @@ import {
   evaluateDirectionalOutcome,
   enrichModelQuantiles,
   buildEnsembleForecast,
-} from './models.js?v=20261214g';
+} from './models.js?v=20261214k';
 import {
   sharpeRatio,
   sharpeTStat,
@@ -26,11 +26,11 @@ import {
   brierScore,
   forecastSkillScore,
   informationRatio,
-} from './quantmath.js?v=20261214g';
-import { fetchIntradayBars, fetchOneMinuteBars } from './data.js?v=20261214g';
-import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261214g';
-import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261214g';
-import { StockForecastChart } from './chart.js?v=20261214g';
+} from './quantmath.js?v=20261214k';
+import { fetchIntradayBars, fetchOneMinuteBars } from './data.js?v=20261214k';
+import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261214k';
+import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261214k';
+import { StockForecastChart } from './chart.js?v=20261214k';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -145,6 +145,7 @@ class StockPredictorApp {
     this.lastEventPulse = { intensity: 0, sentiment: 0, activeCount: 0, earningsProximityBoost: 0, latestEvent: null };
 
     this.predictions = [];
+    this.lockedLivePredictions = new Map(); // immutable live calls so published predictions never rewrite retroactively
     this.regimeShiftIndices = [];
     this.scoredMarkers = [];
     this.lastState = null;
@@ -271,6 +272,7 @@ class StockPredictorApp {
 
     document.getElementById('hazardSelect').addEventListener('change', (e) => {
       this.hazardLambda = Number(e.target.value);
+      this.lockedLivePredictions.clear();
       this.recomputeWithIndicator(
         'Recomputing predictions…',
         `Updating BOCPD hazard λ = ${this.hazardLambda} bars & re-scoring`
@@ -281,6 +283,7 @@ class StockPredictorApp {
     if (volAdaptiveToggle) {
       volAdaptiveToggle.addEventListener('change', (e) => {
         this.volumeAdaptive = e.target.checked;
+        this.lockedLivePredictions.clear();
         this.recomputeWithIndicator(
           'Recomputing predictions…',
           this.volumeAdaptive
@@ -361,6 +364,7 @@ class StockPredictorApp {
         const existing = this.manualEventsByTicker.get(this.activeTicker) || [];
         existing.unshift(scored);
         this.manualEventsByTicker.set(this.activeTicker, existing);
+        this.lockedLivePredictions.clear();
         if (titleInput) titleInput.value = '';
 
         this.recomputeWithIndicator(
@@ -374,6 +378,7 @@ class StockPredictorApp {
     if (clearSimEventsBtn) {
       clearSimEventsBtn.addEventListener('click', () => {
         this.manualEventsByTicker.delete(this.activeTicker);
+        this.lockedLivePredictions.clear();
         this.recomputeWithIndicator(
           'Recomputing predictions…',
           'Cleared simulated catalysts & restored live event baseline'
@@ -730,6 +735,7 @@ class StockPredictorApp {
     this.crossAsset = new CrossAssetModel();
     this.weighter = new HorizonAdaptiveWeighter(HORIZON_KEYS);
     this.predictions = [];
+    this.lockedLivePredictions = new Map(); // immutable live calls so published predictions never rewrite retroactively
     this.regimeShiftIndices = [];
     this.scoredMarkers = [];
 
@@ -757,6 +763,39 @@ class StockPredictorApp {
 
     for (let i = 0; i < this.visibleBars.length; i++) {
       const bar = this.visibleBars[i];
+      const isFinalBar = i === this.visibleBars.length - 1;
+
+      // STRICT CAUSALITY FOR INTRA-BAR +1m PREDICTIONS:
+      // Yahoo Finance timestamps a 5m bar by its OPEN time (e.g. 03:35 covers 03:35..03:39),
+      // so bar.close is NOT known until 03:39:59! Therefore every +1m prediction inside
+      // [bar.time .. bar.time + 4m] MUST be generated using ONLY the model state from
+      // completed 5m bars 0..(i-1) — NEVER from bar[i].close!
+      if (i >= 41 && latestState && oneMinList.length > 0) {
+        const next5mTime = !isFinalBar ? this.visibleBars[i + 1].time : null;
+        while (oneMinCursor < oneMinList.length && oneMinList[oneMinCursor].time < bar.time) {
+          oneMinCursor += 1;
+        }
+        const upper1mTime = isFinalBar
+          ? this.mode === 'live'
+            ? Math.max(bar.time, this.latestOneMinTime)
+            : bar.time
+          : Math.min(next5mTime - 1, bar.time + 4 * 60_000);
+
+        while (oneMinCursor < oneMinList.length && oneMinList[oneMinCursor].time <= upper1mTime) {
+          const mBar = oneMinList[oneMinCursor];
+          oneMinCursor += 1;
+          this.scoreOneMinuteAt(i, mBar.time, mBar.close);
+          this.recordPredictionsAtBar(
+            i,
+            { ...bar, time: mBar.time, close: mBar.close },
+            latestVolScale,
+            latestState.predStd,
+            mBar.time,
+            ['1m']
+          );
+        }
+      }
+
       const flow = this.orderFlow.update(bar);
       this.ema.update(bar.close, this.volumeAdaptive ? flow.relVol : 1.0);
       const benchBar = this.benchByTime.get(bar.time);
@@ -794,61 +833,17 @@ class StockPredictorApp {
         }
 
         if (i >= 40) {
-          const isFinalBar = i === this.visibleBars.length - 1;
-          const next5mTime = !isFinalBar ? this.visibleBars[i + 1].time : null;
           const anchorTime = isFinalBar ? this.getLiveAnchorTime(bar) : bar.time;
-
-          // Score pending 5m..60m (and any prior +1m up to bar.time)
           this.scorePendingPredictions(i, bar, bar.time);
-
-          if (oneMinList.length > 0) {
-            // Record 5m, 15m, 30m, 60m at the 5m bar boundary (or live anchor on final bar)
-            this.recordPredictionsAtBar(
-              i,
-              bar,
-              latestVolScale,
-              latestState.predStd,
-              anchorTime,
-              ['5m', '15m', '30m', '60m']
-            );
-
-            // Advance cursor to 1m bars starting at >= bar.time
-            while (oneMinCursor < oneMinList.length && oneMinList[oneMinCursor].time < bar.time) {
-              oneMinCursor += 1;
-            }
-            // Strictly causal upper bound:
-            // - For historical 5m bars: strictly before next 5m bar (max +4m after bar.time)
-            // - For final bar in Live mode: up to latestOneMinTime
-            // - For final bar in Replay mode: only <= bar.time (zero lookahead!)
-            const upper1mTime = isFinalBar
-              ? this.mode === 'live'
-                ? Math.max(bar.time, this.latestOneMinTime)
-                : bar.time
-              : Math.min(next5mTime - 1, bar.time + 4 * 60_000);
-
-            let recordedAny1m = false;
-            while (oneMinCursor < oneMinList.length && oneMinList[oneMinCursor].time <= upper1mTime) {
-              const mBar = oneMinList[oneMinCursor];
-              oneMinCursor += 1;
-              // Score prior minute's +1m prediction against this exact 1m close
-              this.scoreOneMinuteAt(i, mBar.time, mBar.close);
-              // Record new +1m prediction starting at this exact 1m bar
-              this.recordPredictionsAtBar(
-                i,
-                { ...bar, time: mBar.time, close: mBar.close },
-                latestVolScale,
-                latestState.predStd,
-                mBar.time,
-                ['1m']
-              );
-              recordedAny1m = true;
-            }
-            if (!recordedAny1m && isFinalBar) {
-              this.recordPredictionsAtBar(i, bar, latestVolScale, latestState.predStd, anchorTime, ['1m']);
-            }
-          } else {
-            this.recordPredictionsAtBar(i, bar, latestVolScale, latestState.predStd, anchorTime);
-          }
+          const horizonsToRecord = oneMinList.length > 0 ? ['5m', '15m', '30m', '60m'] : null;
+          this.recordPredictionsAtBar(
+            i,
+            bar,
+            latestVolScale,
+            latestState.predStd,
+            anchorTime,
+            horizonsToRecord
+          );
         }
       } else {
         this.ouGarch.update(bar.close, null);
@@ -960,8 +955,40 @@ class StockPredictorApp {
         const agreeCount = modelName === 'Ensemble'
           ? dirs.filter((d) => d === item.direction).length
           : null;
+        // Immutable Live Lock: once a live prediction is published for a timestamp, never rewrite it
+        const lockKey = `${this.activeTicker}|${modelName}|${h.key}|${originTime}`;
+        const isRecentLive = this.mode === 'live' && Date.now() - originTime <= 15 * 60_000;
+        let locked = isRecentLive ? this.lockedLivePredictions.get(lockKey) : null;
+
+        let predPrice = locked ? locked.predPrice : item.price;
+        let p10Price = locked ? locked.p10Price : (item.p10 ?? item.price);
+        let p50Price = locked ? locked.p50Price : (item.p50 ?? item.price);
+        let p90Price = locked ? locked.p90Price : (item.p90 ?? item.price);
+        let probUp = locked ? locked.probUp : (item.probUp ?? 0.5);
+        const isSubPenny =
+          Math.abs(predPrice - bar.close) < 0.005 ||
+          Math.round(predPrice * 100) === Math.round(bar.close * 100);
+        let predDir = locked
+          ? locked.predDir
+          : isSubPenny
+          ? 'HOLD'
+          : predPrice > bar.close
+          ? 'UP'
+          : 'DOWN';
+
+        if (isRecentLive && !locked) {
+          this.lockedLivePredictions.set(lockKey, {
+            predPrice,
+            p10Price,
+            p50Price,
+            p90Price,
+            probUp,
+            predDir,
+          });
+        }
+
         // Contrarian call: model disagrees with clear >=57% majority consensus of base models
-        const isContrarian = majorityShare >= 0.57 && item.direction !== majorityDir;
+        const isContrarian = predDir !== 'HOLD' && majorityShare >= 0.57 && predDir !== majorityDir;
 
         this.predictions.push({
           id: `${barIdx}-${originTime}-${modelName}-${h.key}`,
@@ -979,15 +1006,15 @@ class StockPredictorApp {
           resolvedIdx: null,
           actualTime: null,
           model: modelName,
-          predPrice: item.price,
-          p10Price: item.p10 ?? item.price,
-          p50Price: item.p50 ?? item.price,
-          p90Price: item.p90 ?? item.price,
-          probUp: item.probUp ?? 0.5,
-          predDir: item.direction,
+          predPrice,
+          p10Price,
+          p50Price,
+          p90Price,
+          probUp,
+          predDir,
           majorityDir,
           isContrarian,
-          inDeadzone: Boolean(item.inDeadzone),
+          inDeadzone: Boolean(item.inDeadzone) || isSubPenny,
           agreeCount,
           totalBase,
           actualPrice: null,
@@ -1021,7 +1048,7 @@ class StockPredictorApp {
     p.brier = outcome.outcomeType === 'flat' ? null : brierScore(p.probUp, actRetPct > 0);
 
     // Idiosyncratic (Factor-Neutral) Directional Edge net of benchmark beta (QQQ/SPY)
-    if (p.benchOriginClose && benchActualClose && p.benchOriginClose > 0) {
+    if (p.benchOriginClose && benchActualClose && p.benchOriginClose > 0 && outcome.outcomeType !== 'hold') {
       const benchScale = p.horizonKey === '1m' ? 0.2 : 1.0;
       const benchRetPct = ((benchActualClose / p.benchOriginClose) - 1) * 100 * benchScale;
       const idioRetPct = actRetPct - (p.stockBeta || 1.0) * benchRetPct;
@@ -1029,7 +1056,7 @@ class StockPredictorApp {
       p.idioEdgePct = dirSign * idioRetPct;
     }
 
-    if (p.model !== 'Ensemble' && outcome.outcomeType !== 'flat') {
+    if (p.model !== 'Ensemble' && outcome.outcomeType !== 'flat' && outcome.outcomeType !== 'hold') {
       // Calibrated Hedge loss: 70% Asymmetric Directional Loss + 30% Quantile Pinball Loss
       const calibratedLoss = 0.70 * outcome.asymLossPct + 0.30 * p.pinballPct;
       this.weighter.observe(p.horizonKey, p.model, calibratedLoss);
@@ -2283,13 +2310,22 @@ class StockPredictorApp {
         const o = p.outcome;
         actualStr = `$${p.actualPrice.toFixed(2)}`;
         const edgeCls =
-          o.outcomeType === 'flat' ? 'muted' : o.directionalEdgePct > 0 ? 'text-up' : 'text-down';
-        edgeHtml = `<span class="${edgeCls}">${o.directionalEdgePct > 0 ? '+' : ''}${o.directionalEdgePct.toFixed(2)}%</span> <span class="muted">(L:${o.asymLossPct.toFixed(2)}%)</span>`;
+          o.outcomeType === 'flat' || o.outcomeType === 'hold'
+            ? 'muted'
+            : o.directionalEdgePct > 0
+            ? 'text-up'
+            : 'text-down';
+        edgeHtml =
+          o.outcomeType === 'hold'
+            ? `<span class="muted">0.00%</span>`
+            : `<span class="${edgeCls}">${o.directionalEdgePct > 0 ? '+' : ''}${o.directionalEdgePct.toFixed(2)}%</span> <span class="muted">(L:${o.asymLossPct.toFixed(2)}%)</span>`;
 
         if (o.outcomeType === 'overshoot') {
           statusBadge = '<span class="badge up">★ OVERSHOOT</span>';
         } else if (o.outcomeType === 'shortfall') {
           statusBadge = '<span class="badge info">✓ RIGHT</span>';
+        } else if (o.outcomeType === 'hold') {
+          statusBadge = '<span class="badge neutral">— HOLD</span>';
         } else if (o.outcomeType === 'flat') {
           statusBadge = '<span class="badge neutral">— FLAT</span>';
         } else {
@@ -2297,7 +2333,13 @@ class StockPredictorApp {
         }
       }
 
-      const sideTag = p.predDir === 'UP'
+      const isSubPennyPred =
+        p.predDir === 'HOLD' ||
+        Math.abs(p.predPrice - p.originPrice) < 0.005 ||
+        Math.round(p.predPrice * 100) === Math.round(p.originPrice * 100);
+      const sideTag = isSubPennyPred
+        ? '<span class="muted">HOLD •</span>'
+        : p.predDir === 'UP'
         ? '<span class="text-up">LONG ▲</span>'
         : '<span class="text-down">SHORT ▼</span>';
 
