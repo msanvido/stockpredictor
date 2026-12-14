@@ -107,6 +107,7 @@ class StockPredictorApp {
     this.sideFilter = 'both'; // 'both' | 'long' | 'short'
     this.allBars = [];
     this.visibleBars = [];
+    this.oneMinBars = [];
     this.oneMinCloseByTime = new Map();
     this.latestOneMinTime = 0;
     this.replayQueue = [];
@@ -662,8 +663,9 @@ class StockPredictorApp {
       this.dataSource = data.source || '';
       this.benchBars = benchData?.bars || [];
       this.benchByTime = new Map(this.benchBars.map((b) => [b.time, b]));
-      this.oneMinCloseByTime = new Map((oneMinBars || []).map((b) => [b.time, b.close]));
-      this.latestOneMinTime = oneMinBars?.length ? oneMinBars[oneMinBars.length - 1].time : 0;
+      this.oneMinBars = oneMinBars || [];
+      this.oneMinCloseByTime = new Map(this.oneMinBars.map((b) => [b.time, b.close]));
+      this.latestOneMinTime = this.oneMinBars.length ? this.oneMinBars[this.oneMinBars.length - 1].time : 0;
       this.tickerEvents = eventsData?.events || [];
       this.corporateActions = eventsData?.corporateActions || [];
       this.dividendInfo = eventsData?.dividendInfo || null;
@@ -749,6 +751,10 @@ class StockPredictorApp {
     const activeEvents = this.getAllActiveEvents();
     let latestEventPulse = { intensity: 0, sentiment: 0, activeCount: 0, earningsProximityBoost: 0, latestEvent: null };
 
+    // Index sorted 1-minute bars so we can causally walk every 1m bar inside each 5m window
+    const oneMinList = this.oneMinBars || [];
+    let oneMinCursor = 0;
+
     for (let i = 0; i < this.visibleBars.length; i++) {
       const bar = this.visibleBars[i];
       const flow = this.orderFlow.update(bar);
@@ -789,9 +795,60 @@ class StockPredictorApp {
 
         if (i >= 40) {
           const isFinalBar = i === this.visibleBars.length - 1;
+          const next5mTime = !isFinalBar ? this.visibleBars[i + 1].time : null;
           const anchorTime = isFinalBar ? this.getLiveAnchorTime(bar) : bar.time;
-          this.scorePendingPredictions(i, bar, isFinalBar ? anchorTime : bar.time);
-          this.recordPredictionsAtBar(i, bar, latestVolScale, latestState.predStd, anchorTime);
+
+          // Score pending 5m..60m (and any prior +1m up to bar.time)
+          this.scorePendingPredictions(i, bar, bar.time);
+
+          if (oneMinList.length > 0) {
+            // Record 5m, 15m, 30m, 60m at the 5m bar boundary (or live anchor on final bar)
+            this.recordPredictionsAtBar(
+              i,
+              bar,
+              latestVolScale,
+              latestState.predStd,
+              anchorTime,
+              ['5m', '15m', '30m', '60m']
+            );
+
+            // Advance cursor to 1m bars starting at >= bar.time
+            while (oneMinCursor < oneMinList.length && oneMinList[oneMinCursor].time < bar.time) {
+              oneMinCursor += 1;
+            }
+            // Strictly causal upper bound:
+            // - For historical 5m bars: strictly before next 5m bar (max +4m after bar.time)
+            // - For final bar in Live mode: up to latestOneMinTime
+            // - For final bar in Replay mode: only <= bar.time (zero lookahead!)
+            const upper1mTime = isFinalBar
+              ? this.mode === 'live'
+                ? Math.max(bar.time, this.latestOneMinTime)
+                : bar.time
+              : Math.min(next5mTime - 1, bar.time + 4 * 60_000);
+
+            let recordedAny1m = false;
+            while (oneMinCursor < oneMinList.length && oneMinList[oneMinCursor].time <= upper1mTime) {
+              const mBar = oneMinList[oneMinCursor];
+              oneMinCursor += 1;
+              // Score prior minute's +1m prediction against this exact 1m close
+              this.scoreOneMinuteAt(i, mBar.time, mBar.close);
+              // Record new +1m prediction starting at this exact 1m bar
+              this.recordPredictionsAtBar(
+                i,
+                { ...bar, time: mBar.time, close: mBar.close },
+                latestVolScale,
+                latestState.predStd,
+                mBar.time,
+                ['1m']
+              );
+              recordedAny1m = true;
+            }
+            if (!recordedAny1m && isFinalBar) {
+              this.recordPredictionsAtBar(i, bar, latestVolScale, latestState.predStd, anchorTime, ['1m']);
+            }
+          } else {
+            this.recordPredictionsAtBar(i, bar, latestVolScale, latestState.predStd, anchorTime);
+          }
         }
       } else {
         this.ouGarch.update(bar.close, null);
@@ -804,6 +861,22 @@ class StockPredictorApp {
 
     this.lastEventPulse = latestEventPulse;
     this.renderDashboard(latestState, latestVolScale, false);
+  }
+
+  scoreOneMinuteAt(barIdx, minuteTimeMs, minuteClose) {
+    if (!Number.isFinite(minuteClose) || minuteClose <= 0) return;
+    const maxLateMs = 2 * 60 * 1000;
+    for (let j = this.predictions.length - 1; j >= Math.max(0, this.predictions.length - 40); j--) {
+      const p = this.predictions[j];
+      if (p.horizonKey !== '1m' || p.outcome !== null || p.expired) continue;
+      if (minuteTimeMs >= p.targetTime) {
+        if (minuteTimeMs - p.targetTime > maxLateMs) {
+          p.expired = true;
+          continue;
+        }
+        this.finalizeScoredPrediction(p, barIdx, minuteTimeMs, minuteClose, null);
+      }
+    }
   }
 
   getAllActiveEvents() {
@@ -830,9 +903,11 @@ class StockPredictorApp {
     return mapped;
   }
 
-  recordPredictionsAtBar(barIdx, bar, volScale, predStd = 0.002, anchorTimeMs = null) {
+  recordPredictionsAtBar(barIdx, bar, volScale, predStd = 0.002, anchorTimeMs = null, onlyHorizons = null) {
     const originTime = anchorTimeMs ?? bar.time;
-    const specs = buildHorizonSpecs(originTime);
+    const allSpecs = buildHorizonSpecs(originTime);
+    const specs = onlyHorizons ? allSpecs.filter((s) => onlyHorizons.includes(s.key)) : allSpecs;
+    if (!specs.length) return;
     const bFc = enrichModelQuantiles(bar.close, this.bocpd.forecast(bar.close, specs), predStd);
     const eFc = enrichModelQuantiles(bar.close, this.ema.forecast(bar.close, specs, volScale, this.volumeAdaptive), predStd);
     const aFc = enrichModelQuantiles(bar.close, this.ar1.forecast(bar.close, specs), predStd);
@@ -889,7 +964,7 @@ class StockPredictorApp {
         const isContrarian = majorityShare >= 0.57 && item.direction !== majorityDir;
 
         this.predictions.push({
-          id: `${barIdx}-${modelName}-${h.key}`,
+          id: `${barIdx}-${originTime}-${modelName}-${h.key}`,
           originIdx: barIdx,
           originTime,
           originPrice: bar.close,
@@ -928,6 +1003,47 @@ class StockPredictorApp {
     }
   }
 
+  finalizeScoredPrediction(p, barIdx, resolvedTime, resolvedPrice, benchActualClose) {
+    p.resolvedIdx = barIdx;
+    p.actualTime = resolvedTime;
+    p.actualPrice = resolvedPrice;
+    const outcome = evaluateDirectionalOutcome(p.originPrice, p.predPrice, resolvedPrice);
+    p.outcome = outcome;
+    p.correct = outcome.correct;
+
+    // Proper Scoring Rules: P10/P50/P90 Pinball Loss & Brier Score vs. No-Skill Baseline
+    const actRetPct = ((resolvedPrice / p.originPrice) - 1) * 100;
+    const p10Pct = ((p.p10Price / p.originPrice) - 1) * 100;
+    const p50Pct = ((p.p50Price / p.originPrice) - 1) * 100;
+    const p90Pct = ((p.p90Price / p.originPrice) - 1) * 100;
+    p.pinballPct = multiQuantilePinballLoss(actRetPct, p10Pct, p50Pct, p90Pct);
+    p.pinballBasePct = 0.5 * Math.abs(actRetPct);
+    p.brier = outcome.outcomeType === 'flat' ? null : brierScore(p.probUp, actRetPct > 0);
+
+    // Idiosyncratic (Factor-Neutral) Directional Edge net of benchmark beta (QQQ/SPY)
+    if (p.benchOriginClose && benchActualClose && p.benchOriginClose > 0) {
+      const benchScale = p.horizonKey === '1m' ? 0.2 : 1.0;
+      const benchRetPct = ((benchActualClose / p.benchOriginClose) - 1) * 100 * benchScale;
+      const idioRetPct = actRetPct - (p.stockBeta || 1.0) * benchRetPct;
+      const dirSign = p.predDir === 'UP' ? 1 : -1;
+      p.idioEdgePct = dirSign * idioRetPct;
+    }
+
+    if (p.model !== 'Ensemble' && outcome.outcomeType !== 'flat') {
+      // Calibrated Hedge loss: 70% Asymmetric Directional Loss + 30% Quantile Pinball Loss
+      const calibratedLoss = 0.70 * outcome.asymLossPct + 0.30 * p.pinballPct;
+      this.weighter.observe(p.horizonKey, p.model, calibratedLoss);
+    }
+
+    if (p.model === 'Ensemble' && p.horizonKey === '15m') {
+      this.scoredMarkers.push({
+        barIdx,
+        correct: p.correct,
+        outcomeType: outcome.outcomeType,
+      });
+    }
+  }
+
   scorePendingPredictions(barIdx, bar, clockTimeMs = null) {
     const maxLateMs = 5 * 60 * 1000; // allow at most 1 missed 5m bar; expire overnight/large gaps
     const evalTime = Math.max(bar.time, clockTimeMs ?? bar.time);
@@ -957,53 +1073,14 @@ class StockPredictorApp {
             resolvedPrice = exactClose;
             resolvedTime = this.oneMinCloseByTime.has(targetMin) ? targetMin : targetMin + 60_000;
           } else {
-            // Offline synthetic fallback only: no 1m feed available
             p.expired = true;
             continue;
           }
         } else if (bar.time < p.targetTime) {
-          // 5m..60m horizons wait for the corresponding 5m bar
           continue;
         }
 
-        p.resolvedIdx = barIdx;
-        p.actualTime = resolvedTime;
-        p.actualPrice = resolvedPrice;
-        const outcome = evaluateDirectionalOutcome(p.originPrice, p.predPrice, resolvedPrice);
-        p.outcome = outcome;
-        p.correct = outcome.correct;
-
-        // Proper Scoring Rules: P10/P50/P90 Pinball Loss & Brier Score vs. No-Skill Baseline
-        const actRetPct = ((resolvedPrice / p.originPrice) - 1) * 100;
-        const p10Pct = ((p.p10Price / p.originPrice) - 1) * 100;
-        const p50Pct = ((p.p50Price / p.originPrice) - 1) * 100;
-        const p90Pct = ((p.p90Price / p.originPrice) - 1) * 100;
-        p.pinballPct = multiQuantilePinballLoss(actRetPct, p10Pct, p50Pct, p90Pct);
-        p.pinballBasePct = 0.5 * Math.abs(actRetPct);
-        p.brier = outcome.outcomeType === 'flat' ? null : brierScore(p.probUp, actRetPct > 0);
-
-        // Idiosyncratic (Factor-Neutral) Directional Edge net of benchmark beta (QQQ/SPY)
-        if (p.benchOriginClose && benchActualClose && p.benchOriginClose > 0) {
-          const benchScale = p.horizonKey === '1m' ? 0.2 : 1.0;
-          const benchRetPct = ((benchActualClose / p.benchOriginClose) - 1) * 100 * benchScale;
-          const idioRetPct = actRetPct - (p.stockBeta || 1.0) * benchRetPct;
-          const dirSign = p.predDir === 'UP' ? 1 : -1;
-          p.idioEdgePct = dirSign * idioRetPct;
-        }
-
-        if (p.model !== 'Ensemble' && outcome.outcomeType !== 'flat') {
-          // Calibrated Hedge loss: 70% Asymmetric Directional Loss + 30% Quantile Pinball Loss
-          const calibratedLoss = 0.70 * outcome.asymLossPct + 0.30 * p.pinballPct;
-          this.weighter.observe(p.horizonKey, p.model, calibratedLoss);
-        }
-
-        if (p.model === 'Ensemble' && p.horizonKey === '15m') {
-          this.scoredMarkers.push({
-            barIdx,
-            correct: p.correct,
-            outcomeType: outcome.outcomeType,
-          });
-        }
+        this.finalizeScoredPrediction(p, barIdx, resolvedTime, resolvedPrice, benchActualClose);
       }
     }
   }
@@ -1026,11 +1103,22 @@ class StockPredictorApp {
         fetchOneMinuteBars(this.activeTicker, customProxy).catch(() => null),
         fetchCachedBars(this.benchSymbol, customProxy, true).catch(() => null),
       ]);
+
+      // Never overwrite an active live Yahoo Finance feed with offline simulated bars on a transient error
+      const isIncomingSim = (data.source || '').toLowerCase().includes('simulated');
+      const wasLive = (this.dataSource || '').toLowerCase().includes('yahoo');
+      if (isIncomingSim && wasLive) {
+        const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        this.setStatus(`Live · feed busy (${nowStr}), retrying next tick`);
+        return;
+      }
+
       seedBarCache(this.activeTicker, data);
       const prevLivePrice = this.liveQuote?.livePrice ?? this.visibleBars[this.visibleBars.length - 1]?.close;
       this.liveQuote = data.quote || this.liveQuote;
       this.dataSource = data.source || this.dataSource;
       if (oneMinBars?.length) {
+        this.oneMinBars = oneMinBars;
         this.oneMinCloseByTime = new Map(oneMinBars.map((b) => [b.time, b.close]));
         this.latestOneMinTime = oneMinBars[oneMinBars.length - 1].time;
       }
@@ -2432,13 +2520,16 @@ class StockPredictorApp {
     } else if (this.eventsFilter === 'news') {
       displayItems = allEvents.filter((ev) => !ev.isCorpAction);
     } else {
-      // 'all': pin scheduled Earnings at the very top so it is never buried under headlines,
-      // followed by simulated/live headlines and top corporate actions
+      // 'all': show newly injected simulated events first, then pinned Earnings,
+      // followed by live headlines and top corporate actions
+      const manualEvs = allEvents.filter((e) => e.manual);
+      const nonManualEvs = allEvents.filter((e) => !e.manual);
       const seen = new Set(allEvents.map((e) => e.id));
       const extraCorp = this.corporateActions.filter((a) => !seen.has(a.id)).slice(0, 4);
       displayItems = [
+        ...manualEvs,
         ...(earningsEventRow ? [earningsEventRow] : []),
-        ...allEvents,
+        ...nonManualEvs,
         ...extraCorp,
       ];
     }
