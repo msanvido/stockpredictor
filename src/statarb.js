@@ -27,17 +27,122 @@ export function seedBarCache(symbol, data) {
   barCache.set(symbol.trim().toUpperCase(), { ts: Date.now(), data });
 }
 
-export const CORE_PAIRS = [
-  { a: 'NVDA', b: 'AMD', sector: 'Semis' },
-  { a: 'AAPL', b: 'MSFT', sector: 'Mega Tech' },
-  { a: 'AMZN', b: 'MSFT', sector: 'Cloud' },
-  { a: 'META', b: 'GOOGL', sector: 'Ads' },
-  { a: 'QQQ', b: 'SPY', sector: 'Index ETF' },
-  { a: 'NVDA', b: 'QQQ', sector: 'ETF Residual' },
-  { a: 'TSLA', b: 'QQQ', sector: 'ETF Residual' },
-  { a: 'META', b: 'QQQ', sector: 'ETF Residual' },
-  { a: 'AAPL', b: 'QQQ', sector: 'ETF Residual' },
-];
+export const PEER_MAP = {
+  TSLA: [
+    { b: 'RIVN', sector: 'EV Peer' },
+    { b: 'GM', sector: 'Auto Peer' },
+    { b: 'F', sector: 'Auto Peer' },
+    { b: 'XLY', sector: 'Consumer ETF' },
+    { b: 'QQQ', sector: 'Nasdaq 100' },
+    { b: 'SPY', sector: 'S&P 500' },
+  ],
+  META: [
+    { b: 'GOOGL', sector: 'Digital Ads' },
+    { b: 'SNAP', sector: 'Social Peer' },
+    { b: 'AMZN', sector: 'Big Tech' },
+    { b: 'XLC', sector: 'Comm ETF' },
+    { b: 'QQQ', sector: 'Nasdaq 100' },
+    { b: 'SPY', sector: 'S&P 500' },
+  ],
+  NVDA: [
+    { b: 'AMD', sector: 'Semis Peer' },
+    { b: 'AVGO', sector: 'AI Semis' },
+    { b: 'TSM', sector: 'Foundry' },
+    { b: 'SMH', sector: 'Semis ETF' },
+    { b: 'QQQ', sector: 'Nasdaq 100' },
+    { b: 'SPY', sector: 'S&P 500' },
+  ],
+  AAPL: [
+    { b: 'MSFT', sector: 'Mega Tech' },
+    { b: 'GOOGL', sector: 'Big Tech' },
+    { b: 'AMZN', sector: 'Big Tech' },
+    { b: 'XLK', sector: 'Tech ETF' },
+    { b: 'QQQ', sector: 'Nasdaq 100' },
+    { b: 'SPY', sector: 'S&P 500' },
+  ],
+  MSFT: [
+    { b: 'ORCL', sector: 'Enterprise Cloud' },
+    { b: 'AMZN', sector: 'Cloud Peer' },
+    { b: 'GOOGL', sector: 'Cloud / AI' },
+    { b: 'AAPL', sector: 'Mega Tech' },
+    { b: 'IGV', sector: 'Software ETF' },
+    { b: 'QQQ', sector: 'Nasdaq 100' },
+  ],
+  ORCL: [
+    { b: 'MSFT', sector: 'Enterprise Cloud' },
+    { b: 'CRM', sector: 'Enterprise SaaS' },
+    { b: 'SAP', sector: 'ERP Peer' },
+    { b: 'IBM', sector: 'Enterprise IT' },
+    { b: 'IGV', sector: 'Software ETF' },
+    { b: 'QQQ', sector: 'Nasdaq 100' },
+  ],
+  AMZN: [
+    { b: 'MSFT', sector: 'Cloud Peer' },
+    { b: 'GOOGL', sector: 'Cloud / Ads' },
+    { b: 'WMT', sector: 'Retail Peer' },
+    { b: 'XLY', sector: 'Consumer ETF' },
+    { b: 'QQQ', sector: 'Nasdaq 100' },
+    { b: 'SPY', sector: 'S&P 500' },
+  ],
+  GOOGL: [
+    { b: 'META', sector: 'Digital Ads' },
+    { b: 'MSFT', sector: 'Cloud / AI' },
+    { b: 'AMZN', sector: 'Big Tech' },
+    { b: 'XLC', sector: 'Comm ETF' },
+    { b: 'QQQ', sector: 'Nasdaq 100' },
+    { b: 'SPY', sector: 'S&P 500' },
+  ],
+  AMD: [
+    { b: 'NVDA', sector: 'Semis Peer' },
+    { b: 'AVGO', sector: 'AI Semis' },
+    { b: 'INTC', sector: 'CPUs Peer' },
+    { b: 'SMH', sector: 'Semis ETF' },
+    { b: 'QQQ', sector: 'Nasdaq 100' },
+    { b: 'SPY', sector: 'S&P 500' },
+  ],
+  SPY: [
+    { b: 'QQQ', sector: 'Nasdaq 100' },
+    { b: 'IWM', sector: 'Small Cap' },
+    { b: 'DIA', sector: 'Dow 30' },
+    { b: 'XLK', sector: 'Tech ETF' },
+    { b: 'XLF', sector: 'Financials ETF' },
+  ],
+  QQQ: [
+    { b: 'SPY', sector: 'S&P 500' },
+    { b: 'SMH', sector: 'Semis ETF' },
+    { b: 'XLK', sector: 'Tech ETF' },
+    { b: 'IWM', sector: 'Small Cap' },
+    { b: 'DIA', sector: 'Dow 30' },
+  ],
+};
+
+export function getPairsForTicker(activeTicker, userTickers = []) {
+  const sym = (activeTicker || '').trim().toUpperCase();
+  if (!sym) return [];
+
+  const peers = [];
+  const seen = new Set([sym]);
+  const addPeer = (b, sector) => {
+    const cleanB = (b || '').trim().toUpperCase();
+    if (!cleanB || seen.has(cleanB)) return;
+    seen.add(cleanB);
+    peers.push({ a: sym, b: cleanB, sector });
+  };
+
+  if (PEER_MAP[sym]) {
+    for (const p of PEER_MAP[sym]) addPeer(p.b, p.sector);
+  } else {
+    // Dynamic peer list for any custom symbol: market benchmarks + user's other tracked tickers
+    addPeer('QQQ', 'Nasdaq 100');
+    addPeer('SPY', 'S&P 500');
+    addPeer('IWM', 'Small Cap');
+    for (const t of userTickers) {
+      if (peers.length >= 6) break;
+      addPeer(t, 'Watchlist Peer');
+    }
+  }
+  return peers;
+}
 
 export function analyzePair(symA, symB, barsA, barsB, sector = 'Pair') {
   if (!barsA?.length || !barsB?.length) return null;
@@ -189,7 +294,7 @@ export function analyzePair(symA, symB, barsA, barsB, sector = 'Pair') {
   };
 }
 
-export function computeBasketDispersion(symbolBarMap) {
+export function computeBasketDispersion(symbolBarMap, focusSymbol = '') {
   const entries = [];
   for (const [sym, bars] of Object.entries(symbolBarMap)) {
     if (!bars || bars.length < 15) continue;
@@ -218,7 +323,23 @@ export function computeBasketDispersion(symbolBarMap) {
   const leader = entries[entries.length - 1];
   const spreadPct = leader.ret60Pct - laggard.ret60Pct;
 
+  const focusSym = (focusSymbol || '').trim().toUpperCase();
+  const focusEntry = entries.find((e) => e.sym === focusSym) || null;
+  const peersOnly = entries.filter((e) => e.sym !== focusSym);
+  const peerAvgRet60Pct = peersOnly.length
+    ? peersOnly.reduce((s, e) => s + e.ret60Pct, 0) / peersOnly.length
+    : 0;
+  // Rank 1 = strongest (leader), Rank N = weakest (laggard)
+  const focusRank = focusEntry
+    ? entries.length - entries.findIndex((e) => e.sym === focusSym)
+    : null;
+
   return {
+    focusSym,
+    focusEntry,
+    focusRank,
+    peerAvgRet60Pct,
+    relToPeersPct: focusEntry ? focusEntry.ret60Pct - peerAvgRet60Pct : 0,
     laggard,
     leader,
     spreadPct,
@@ -226,21 +347,9 @@ export function computeBasketDispersion(symbolBarMap) {
   };
 }
 
-export async function runStatArbScan(userTickers = [], customProxy = '', forceRefresh = false) {
-  const pairDefs = [...CORE_PAIRS];
-  const seenPairs = new Set(pairDefs.map((p) => `${p.a}/${p.b}`));
-
-  // Also add any custom user ticker paired against QQQ
-  for (const rawSym of userTickers) {
-    const sym = rawSym.trim().toUpperCase();
-    if (!sym || sym === 'QQQ' || sym === 'SPY') continue;
-    const key = `${sym}/QQQ`;
-    if (!seenPairs.has(key)) {
-      seenPairs.add(key);
-      pairDefs.push({ a: sym, b: 'QQQ', sector: 'Watchlist' });
-    }
-  }
-
+export async function runStatArbScan(activeTicker, userTickers = [], customProxy = '', forceRefresh = false) {
+  const focusSym = (activeTicker || '').trim().toUpperCase();
+  const pairDefs = getPairsForTicker(focusSym, userTickers);
   const uniqueSymbols = [...new Set(pairDefs.flatMap((p) => [p.a, p.b]))];
   const fetched = await Promise.all(
     uniqueSymbols.map(async (sym) => {
@@ -264,13 +373,11 @@ export async function runStatArbScan(userTickers = [], customProxy = '', forceRe
   // Sort by actionable priority first, then |zScore| descending
   pairs.sort((x, y) => y.priority - x.priority || Math.abs(y.zScore) - Math.abs(x.zScore));
 
-  // Basket dispersion over equities (exclude broad index ETFs for cleaner stock dispersion)
-  const stockOnlyMap = Object.fromEntries(
-    Object.entries(symbolBarMap).filter(([sym]) => sym !== 'SPY' && sym !== 'QQQ')
-  );
-  const dispersion = computeBasketDispersion(stockOnlyMap);
+  // Peer basket dispersion centered on the active stock
+  const dispersion = computeBasketDispersion(symbolBarMap, focusSym);
 
   return {
+    activeTicker: focusSym,
     pairs,
     dispersion,
     scannedAt: Date.now(),

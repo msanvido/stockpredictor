@@ -153,16 +153,17 @@ export function normalizeCorporateAction(action, symbol) {
   const type = (action.type || 'ACTION').toUpperCase();
   const isSplit = type === 'SPLIT';
   const isDiv = type === 'DIVIDEND';
+  const isAnalyst = type === 'ANALYST';
   return {
     id: action.id || `${type}-${action.time}`,
     time: action.time,
     title: action.title || `${symbol} ${type}`,
-    publisher: action.upcoming ? 'Nasdaq Calendar' : 'Corporate Action',
+    publisher: action.publisher || (action.upcoming ? 'Nasdaq Calendar' : 'Corporate Action'),
     link: '',
-    category: isSplit ? 'SPLIT' : isDiv ? 'DIVIDEND' : 'CAPGAIN',
+    category: isSplit ? 'SPLIT' : isDiv ? 'DIVIDEND' : isAnalyst ? 'ANALYST' : 'CAPGAIN',
     relevance: 1.0,
-    impact: isSplit ? 0.88 : isDiv ? 0.55 : 0.45,
-    sentiment: 0, // corporate actions widen vol/hazard without directional bias
+    impact: isSplit ? 0.88 : isAnalyst ? 0.78 : isDiv ? 0.55 : 0.45,
+    sentiment: typeof action.sentiment === 'number' ? action.sentiment : 0,
     manual: false,
     isCorpAction: true,
     upcoming: Boolean(action.upcoming),
@@ -259,22 +260,113 @@ export async function fetchTickerEvents(symbol, customProxy = '') {
   let payload = null;
   if (isLocalHost) {
     try {
-      payload = await fetchJson(`/api/events?symbol=${encodeURIComponent(sym)}`, 6000);
+      payload = await fetchJson(`/api/events?symbol=${encodeURIComponent(sym)}`, 9000);
     } catch {
       payload = null;
     }
   }
 
-  // Fallback for static hosting (GitHub Pages): try custom proxy if provided
-  if (!payload && customProxy.trim()) {
-    try {
-      const target = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(sym)}&newsCount=12&quotesCount=1`;
-      const raw = await fetchJson(`${customProxy.trim()}${encodeURIComponent(target)}`, 3500);
+  // Fallback for static hosting (GitHub Pages): race custom proxy + public CORS proxies
+  if (!payload) {
+    const proxies = [
+      ...(customProxy.trim() ? [(u) => `${customProxy.trim()}${encodeURIComponent(u)}`] : []),
+      (u) => `https://corsproxy.io/?url=${encodeURIComponent(u)}`,
+      (u) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`,
+    ];
+    const fetchViaProxies = async (targetUrl, timeoutMs = 4000) => {
+      try {
+        return await Promise.any(proxies.map((mk) => fetchJson(mk(targetUrl), timeoutMs)));
+      } catch {
+        return null;
+      }
+    };
+
+    const todayEtIso = ET_DAY_FMT.format(new Date());
+    const [searchRaw, corpRaw, earnCalRaw, anaRaw] = await Promise.all([
+      fetchViaProxies(`https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(sym)}&newsCount=12&quotesCount=1`),
+      fetchViaProxies(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=5y&interval=1mo&events=div,splits,capitalGain`),
+      fetchViaProxies(`https://api.nasdaq.com/api/calendar/earnings?date=${todayEtIso}`),
+      fetchViaProxies(`https://api.nasdaq.com/api/analyst/${encodeURIComponent(sym)}/earnings-date`),
+    ]);
+
+    if (searchRaw || corpRaw || earnCalRaw || anaRaw) {
+      const calRows = earnCalRaw?.data?.rows || [];
+      const calMatch = calRows.find((r) => (r.symbol || '').toUpperCase() === sym);
+      let earningsObj = null;
+      if (calMatch) {
+        const timing = (calMatch.time || '').includes('after')
+          ? 'After Hours'
+          : (calMatch.time || '').includes('pre')
+          ? 'Pre-Market'
+          : '';
+        earningsObj = {
+          date: new Date(`${todayEtIso}T16:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }),
+          isoDate: todayEtIso,
+          timing,
+          epsForecast: calMatch.epsForecast || null,
+          lastYearEps: calMatch.lastYearEPS || null,
+          fiscalQuarter: calMatch.fiscalQuarterEnding || null,
+          source: 'Nasdaq Calendar',
+        };
+      } else {
+        const ann = anaRaw?.data?.announcement || '';
+        const datePart = ann.includes(':') ? ann.split(':').slice(1).join(':').trim() : '';
+        if (datePart) {
+          earningsObj = { date: datePart, source: 'Nasdaq Analyst' };
+        }
+      }
+
+      const cRes = corpRaw?.chart?.result?.[0];
+      const metaPrice = cRes?.meta?.regularMarketPrice || null;
+      const evMap = cRes?.events || {};
+      const corpList = [];
+      const divList = [];
+      for (const d of Object.values(evMap.dividends || {})) {
+        if (d.date && d.amount != null) {
+          divList.push({ time: d.date * 1000, amount: Number(d.amount) });
+          corpList.push({
+            id: `div-${d.date}`,
+            type: 'DIVIDEND',
+            time: d.date * 1000,
+            amount: Number(d.amount),
+            title: `Cash Dividend $${Number(d.amount).toFixed(2)}/sh (Ex-Div)`,
+          });
+        }
+      }
+      for (const sp of Object.values(evMap.splits || {})) {
+        if (sp.date) {
+          const ratio = sp.splitRatio || `${sp.numerator}:${sp.denominator}`;
+          corpList.push({
+            id: `split-${sp.date}`,
+            type: 'SPLIT',
+            time: sp.date * 1000,
+            ratio,
+            title: `Stock Split (${ratio})`,
+          });
+        }
+      }
+      divList.sort((a, b) => a.time - b.time);
+      const lastDiv = divList[divList.length - 1] || null;
+      const ttmSum = divList
+        .filter((d) => Date.now() - d.time <= 366 * 86400 * 1000)
+        .reduce((s, d) => s + d.amount, 0);
+      const dividendInfo = lastDiv
+        ? {
+            annualized: ttmSum > 0 ? `$${ttmSum.toFixed(2)}` : null,
+            yieldPct: ttmSum > 0 && metaPrice ? `${((ttmSum / metaPrice) * 100).toFixed(2)}%` : null,
+            exDividendDate: new Date(lastDiv.time).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }),
+            lastAmount: lastDiv.amount,
+          }
+        : null;
+
       payload = {
         symbol: sym,
-        companyName: raw.quotes?.[0]?.shortname || sym,
-        earningsDate: null,
-        news: (raw.news || [])
+        companyName: searchRaw?.quotes?.[0]?.shortname || sym,
+        earnings: earningsObj,
+        earningsDate: earningsObj?.date || null,
+        dividendInfo,
+        corporateActions: corpList.sort((a, b) => b.time - a.time).slice(0, 16),
+        news: (searchRaw?.news || [])
           .filter((n) => n.providerPublishTime && n.title)
           .map((n, idx) => ({
             id: n.uuid || `${n.providerPublishTime}-${idx}`,
@@ -285,8 +377,6 @@ export async function fetchTickerEvents(symbol, customProxy = '') {
             relatedTickers: n.relatedTickers || [],
           })),
       };
-    } catch {
-      payload = null;
     }
   }
 

@@ -200,7 +200,7 @@ class StockPredictorApp {
     this.benchSymbol = 'QQQ';
     this.benchBars = [];
     this.benchByTime = new Map();
-    this.statArbLoaded = false;
+    this.statArbSeq = 0;
 
     this.tickerEvents = [];
     this.corporateActions = [];
@@ -696,11 +696,8 @@ class StockPredictorApp {
         data.source
       );
 
-      // Run initial background Stat-Arb scan once after main chart renders
-      if (!this.statArbLoaded) {
-        this.statArbLoaded = true;
-        this.refreshStatArb(false);
-      }
+      // Refresh Stat-Arb scanner strictly for the active stock (uses 60s peer bar cache)
+      this.refreshStatArb(false);
     } finally {
       if (seq === this.loadSeq) {
         this.setLoadingState(false);
@@ -1922,13 +1919,18 @@ class StockPredictorApp {
       let earnSub = 'No upcoming date reported yet';
       if (this.earningsDate) {
         const timingStr = eInfo?.timing ? ` · ${escapeHtml(eInfo.timing)}` : '';
+        const estFlag = eInfo?.isEstimate ? ' (Est)' : '';
         const dayStr = d === 0 ? 'TODAY' : d === 1 ? 'Tomorrow' : typeof d === 'number' && d > 1 ? `in ${d}d` : '';
-        earnVal = `${escapeHtml(this.earningsDate)}${timingStr}`;
+        earnVal = `${escapeHtml(this.earningsDate)}${estFlag}${timingStr}`;
         const bits = [];
         if (dayStr) bits.push(dayStr);
         if (eInfo?.epsForecast) bits.push(`EPS Est ${escapeHtml(eInfo.epsForecast)}`);
-        if (eInfo?.lastYearEps) bits.push(`Prior Yr ${escapeHtml(eInfo.lastYearEps)}`);
-        if (eInfo?.fiscalQuarter) bits.push(`FQ ${escapeHtml(eInfo.fiscalQuarter)}`);
+        if (eInfo?.revenueForecast) bits.push(`Rev ${escapeHtml(eInfo.revenueForecast)}`);
+        if (eInfo?.lastSurprise?.surprisePct) {
+          bits.push(`Last Qtr ${escapeHtml(eInfo.lastSurprise.surprisePct)}`);
+        } else if (eInfo?.lastYearEps) {
+          bits.push(`Prior Yr ${escapeHtml(eInfo.lastYearEps)}`);
+        }
         if (isImminent) bits.push('Pre-earnings vol boost active');
         earnSub = bits.join(' · ') || 'Scheduled report';
       }
@@ -1950,6 +1952,7 @@ class StockPredictorApp {
 
       const splits = this.corporateActions.filter((a) => a.category === 'SPLIT');
       const capGains = this.corporateActions.filter((a) => a.category === 'CAPGAIN');
+      const analystActs = this.corporateActions.filter((a) => a.category === 'ANALYST');
       const divCount = this.corporateActions.filter((a) => a.category === 'DIVIDEND').length;
       let actVal = 'No Recent Splits';
       let actSub = divCount > 0 ? `${divCount} dividend ex-dates recorded (5y)` : 'No splits or capital gains (5y)';
@@ -1961,7 +1964,11 @@ class StockPredictorApp {
           year: 'numeric',
         });
         actVal = `${latestSp.upcoming ? 'Upcoming ' : ''}${escapeHtml(latestSp.ratio || '')} Split`;
-        actSub = `${latestSp.upcoming ? 'Exec' : 'Effective'} ${spDate}${divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
+        actSub = `${latestSp.upcoming ? 'Exec' : 'Effective'} ${spDate}${analystActs.length ? ` · ${analystActs.length} recent analyst calls` : divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
+      } else if (analystActs.length > 0) {
+        const latestA = analystActs[0];
+        actVal = escapeHtml(latestA.title);
+        actSub = `${analystActs.length} Wall St rating update${analystActs.length === 1 ? '' : 's'} (90d)${divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
       } else if (capGains.length > 0) {
         const cg = capGains[0];
         actVal = `Cap Gain $${Number(cg.amount || 0).toFixed(2)}`;
@@ -2089,7 +2096,7 @@ class StockPredictorApp {
         : 'cat-chip';
       const sentCls = ev.sentiment > 0.12 ? 'up' : ev.sentiment < -0.12 ? 'down' : 'neutral';
       const sentTxt =
-        ev.isCorpAction
+        ev.isCorpAction && ev.category !== 'ANALYST'
           ? ev.upcoming
             ? 'Upcoming'
             : 'Historical'
@@ -2267,13 +2274,18 @@ class StockPredictorApp {
       let earnSub = 'No upcoming date reported yet';
       if (this.earningsDate) {
         const timingStr = eInfo?.timing ? ` · ${escapeHtml(eInfo.timing)}` : '';
+        const estFlag = eInfo?.isEstimate ? ' (Est)' : '';
         const dayStr = d === 0 ? 'TODAY' : d === 1 ? 'Tomorrow' : typeof d === 'number' && d > 1 ? `in ${d}d` : '';
-        earnVal = `${escapeHtml(this.earningsDate)}${timingStr}`;
+        earnVal = `${escapeHtml(this.earningsDate)}${estFlag}${timingStr}`;
         const bits = [];
         if (dayStr) bits.push(dayStr);
         if (eInfo?.epsForecast) bits.push(`EPS Est ${escapeHtml(eInfo.epsForecast)}`);
-        if (eInfo?.lastYearEps) bits.push(`Prior Yr ${escapeHtml(eInfo.lastYearEps)}`);
-        if (eInfo?.fiscalQuarter) bits.push(`FQ ${escapeHtml(eInfo.fiscalQuarter)}`);
+        if (eInfo?.revenueForecast) bits.push(`Rev ${escapeHtml(eInfo.revenueForecast)}`);
+        if (eInfo?.lastSurprise?.surprisePct) {
+          bits.push(`Last Qtr ${escapeHtml(eInfo.lastSurprise.surprisePct)}`);
+        } else if (eInfo?.lastYearEps) {
+          bits.push(`Prior Yr ${escapeHtml(eInfo.lastYearEps)}`);
+        }
         if (isImminent) bits.push('Pre-earnings vol boost active');
         earnSub = bits.join(' · ') || 'Scheduled report';
       }
@@ -2295,6 +2307,7 @@ class StockPredictorApp {
 
       const splits = this.corporateActions.filter((a) => a.category === 'SPLIT');
       const capGains = this.corporateActions.filter((a) => a.category === 'CAPGAIN');
+      const analystActs = this.corporateActions.filter((a) => a.category === 'ANALYST');
       const divCount = this.corporateActions.filter((a) => a.category === 'DIVIDEND').length;
       let actVal = 'No Recent Splits';
       let actSub = divCount > 0 ? `${divCount} dividend ex-dates recorded (5y)` : 'No splits or capital gains (5y)';
@@ -2306,7 +2319,11 @@ class StockPredictorApp {
           year: 'numeric',
         });
         actVal = `${latestSp.upcoming ? 'Upcoming ' : ''}${escapeHtml(latestSp.ratio || '')} Split`;
-        actSub = `${latestSp.upcoming ? 'Exec' : 'Effective'} ${spDate}${divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
+        actSub = `${latestSp.upcoming ? 'Exec' : 'Effective'} ${spDate}${analystActs.length ? ` · ${analystActs.length} recent analyst calls` : divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
+      } else if (analystActs.length > 0) {
+        const latestA = analystActs[0];
+        actVal = escapeHtml(latestA.title);
+        actSub = `${analystActs.length} Wall St rating update${analystActs.length === 1 ? '' : 's'} (90d)${divCount > 0 ? ` · ${divCount} dividends (5y)` : ''}`;
       } else if (capGains.length > 0) {
         const cg = capGains[0];
         actVal = `Cap Gain $${Number(cg.amount || 0).toFixed(2)}`;
@@ -2434,7 +2451,7 @@ class StockPredictorApp {
         : 'cat-chip';
       const sentCls = ev.sentiment > 0.12 ? 'up' : ev.sentiment < -0.12 ? 'down' : 'neutral';
       const sentTxt =
-        ev.isCorpAction
+        ev.isCorpAction && ev.category !== 'ANALYST'
           ? ev.upcoming
             ? 'Upcoming'
             : 'Historical'
@@ -2473,49 +2490,62 @@ class StockPredictorApp {
   }
 
   async refreshStatArb(forceRefresh = false) {
+    const scanSeq = ++this.statArbSeq;
+    const focusSym = this.activeTicker;
+    const headingEl = document.getElementById('statArbHeading');
+    const subEl = document.getElementById('statArbSubtitle');
     const statusBadge = document.getElementById('statArbStatusBadge');
     const scanBtn = document.getElementById('scanArbBtn');
     const tbody = document.getElementById('statArbBody');
     const dispEl = document.getElementById('dispersionBar');
     if (!tbody) return;
 
+    if (headingEl) {
+      headingEl.textContent = `Stat-Arb & Pairs Dislocation Scanner — ${focusSym}`;
+    }
+    if (subEl) {
+      subEl.textContent = `Sector peers & ETF residuals anchored on ${focusSym} · OU half-life, lag-1 lead-lag & BOCPD spread-break protection · Click any row to load peer leg`;
+    }
     if (statusBadge) {
-      statusBadge.textContent = 'Scanning pairs…';
+      statusBadge.textContent = `Scanning ${focusSym} peers…`;
       statusBadge.className = 'badge info';
     }
     if (scanBtn) scanBtn.disabled = true;
 
     try {
       const customProxy = document.getElementById('proxyInput')?.value || '';
-      const result = await runStatArbScan(this.tickers, customProxy, forceRefresh);
-      const { pairs, dispersion, scannedAt, symbolCount } = result;
+      const result = await runStatArbScan(focusSym, this.tickers, customProxy, forceRefresh);
+      if (scanSeq !== this.statArbSeq) return; // ignore stale scan from earlier ticker
+      const { pairs, dispersion, scannedAt } = result;
 
-      // Render Cross-Sectional Basket Dispersion
+      // Render Peer Basket Dispersion anchored on the active stock
       if (dispEl && dispersion) {
-        const { laggard, leader, spreadPct, count } = dispersion;
+        const { focusEntry, focusRank, peerAvgRet60Pct, relToPeersPct, laggard, leader, count } = dispersion;
+        const focusRet = focusEntry ? focusEntry.ret60Pct : 0;
+        const relCls = relToPeersPct >= 0.15 ? 'text-up' : relToPeersPct <= -0.15 ? 'text-down' : '';
         dispEl.innerHTML = `
-          <span class="disp-item"><strong>Basket Dispersion (${count} stocks · 60m):</strong> <span class="badge info">${spreadPct.toFixed(2)}% spread</span></span>
-          <span class="disp-item"><span class="muted">Oversold (Long):</span> <strong class="text-up">${laggard.sym} ${laggard.ret60Pct >= 0 ? '+' : ''}${laggard.ret60Pct.toFixed(2)}%</strong></span>
-          <span class="disp-item"><span class="muted">Overbought (Short):</span> <strong class="text-down">${leader.sym} ${leader.ret60Pct >= 0 ? '+' : ''}${leader.ret60Pct.toFixed(2)}%</strong></span>
+          <span class="disp-item"><strong>${escapeHtml(focusSym)} vs. ${count - 1} Peers (60m):</strong> <strong class="${focusRet >= 0 ? 'text-up' : 'text-down'}">${focusRet >= 0 ? '+' : ''}${focusRet.toFixed(2)}%</strong> <span class="badge info">Rank #${focusRank}/${count}</span></span>
+          <span class="disp-item"><span class="muted">vs Peer Avg (${peerAvgRet60Pct >= 0 ? '+' : ''}${peerAvgRet60Pct.toFixed(2)}%):</span> <strong class="${relCls}">${relToPeersPct >= 0 ? '+' : ''}${relToPeersPct.toFixed(2)}%</strong></span>
+          <span class="disp-item"><span class="muted">Laggard:</span> <strong class="text-up">${laggard.sym} ${laggard.ret60Pct >= 0 ? '+' : ''}${laggard.ret60Pct.toFixed(2)}%</strong> · <span class="muted">Leader:</span> <strong class="text-down">${leader.sym} ${leader.ret60Pct >= 0 ? '+' : ''}${leader.ret60Pct.toFixed(2)}%</strong></span>
         `;
       }
 
       tbody.innerHTML = '';
       if (!pairs.length) {
-        tbody.innerHTML = `<tr><td colspan="7" class="empty-row">Unable to align pair bars for stat-arb scan.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-row">Unable to align ${escapeHtml(focusSym)} peer bars for stat-arb scan.</td></tr>`;
       } else {
         for (const pair of pairs) {
           const tr = document.createElement('tr');
-          tr.title = `Click to load ${pair.symA} in the main chart`;
+          tr.title = `Click to switch main chart to peer ${pair.symB}`;
           tr.addEventListener('click', () => {
-            if (!this.tickers.includes(pair.symA)) {
-              this.tickers.push(pair.symA);
+            if (!this.tickers.includes(pair.symB)) {
+              this.tickers.push(pair.symB);
               saveTickers(this.tickers);
               this.renderTickerPills();
             }
-            if (pair.symA !== this.activeTicker) {
+            if (pair.symB !== this.activeTicker) {
               this.stopTimer();
-              this.loadTicker(pair.symA);
+              this.loadTicker(pair.symB);
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }
           });
@@ -2588,16 +2618,16 @@ class StockPredictorApp {
       const watchCount = pairs.filter((p) => p.signalType === 'watch').length;
       const timeStr = new Date(scannedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       if (statusBadge) {
-        statusBadge.textContent = `${symbolCount} syms · ${activeCount} active · ${watchCount} watch (${timeStr})`;
+        statusBadge.textContent = `${focusSym} · ${pairs.length} pairs · ${activeCount} active · ${watchCount} watch (${timeStr})`;
         statusBadge.className = `badge ${activeCount > 0 ? 'up' : watchCount > 0 ? 'warn' : 'neutral'}`;
       }
     } catch {
-      if (statusBadge) {
+      if (scanSeq === this.statArbSeq && statusBadge) {
         statusBadge.textContent = 'Scan failed';
         statusBadge.className = 'badge down';
       }
     } finally {
-      if (scanBtn) scanBtn.disabled = false;
+      if (scanSeq === this.statArbSeq && scanBtn) scanBtn.disabled = false;
     }
   }
 }
