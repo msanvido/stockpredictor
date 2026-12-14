@@ -4,9 +4,9 @@
  * paired with BOCPD spread-break detection as a cointegration stop-loss filter.
  */
 
-import { fetchIntradayBars } from './data.js';
-import { BOCPDModel } from './bocpd.js';
-import { fitOrnsteinUhlenbeck } from './quantmath.js';
+import { fetchIntradayBars } from './data.js?v=20261214d';
+import { BOCPDModel } from './bocpd.js?v=20261214d';
+import { fitOrnsteinUhlenbeck } from './quantmath.js?v=20261214d';
 
 const CACHE_TTL_MS = 60_000;
 const barCache = new Map(); // symbol -> { ts, data }
@@ -348,13 +348,14 @@ export function computeBasketDispersion(symbolBarMap, focusSymbol = '') {
 }
 
 export async function runStatArbScan(activeTicker, userTickers = [], customProxy = '', forceRefresh = false) {
-  const focusSym = (activeTicker || '').trim().toUpperCase();
-  const pairDefs = getPairsForTicker(focusSym, userTickers);
+  const focusSym = (typeof activeTicker === 'string' ? activeTicker : '').trim().toUpperCase();
+  const proxyStr = typeof customProxy === 'string' ? customProxy : '';
+  const pairDefs = getPairsForTicker(focusSym, Array.isArray(userTickers) ? userTickers : []);
   const uniqueSymbols = [...new Set(pairDefs.flatMap((p) => [p.a, p.b]))];
   const fetched = await Promise.all(
     uniqueSymbols.map(async (sym) => {
       try {
-        const data = await fetchCachedBars(sym, customProxy, forceRefresh);
+        const data = await fetchCachedBars(sym, proxyStr, forceRefresh);
         return [sym, data.bars];
       } catch {
         return [sym, null];

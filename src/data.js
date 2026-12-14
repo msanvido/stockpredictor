@@ -102,9 +102,10 @@ export async function fetchIntradayBars(ticker, customProxy = '') {
     ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
 
   // 1. Custom proxy first if user explicitly entered one
-  if (customProxy.trim()) {
+  const proxyPrefix = typeof customProxy === 'string' ? customProxy.trim() : '';
+  if (proxyPrefix) {
     try {
-      const json = await fetchJsonWithTimeout(`${customProxy.trim()}${encodeURIComponent(targetUrl)}`, 4000);
+      const json = await fetchJsonWithTimeout(`${proxyPrefix}${encodeURIComponent(targetUrl)}`, 4000);
       const parsed = parseYahooChart(json, symbol);
       if (parsed) return parsed;
     } catch {

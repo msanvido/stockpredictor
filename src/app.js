@@ -1,4 +1,4 @@
-import { BOCPDModel } from './bocpd.js';
+import { BOCPDModel } from './bocpd.js?v=20261214d';
 import {
   EMATrendModel,
   AR1MeanReversionModel,
@@ -10,7 +10,7 @@ import {
   TRADE_DEADZONE_PCT,
   evaluateDirectionalOutcome,
   buildEnsembleForecast,
-} from './models.js';
+} from './models.js?v=20261214d';
 import {
   sharpeRatio,
   sharpeTStat,
@@ -21,11 +21,11 @@ import {
   parametricVar,
   parametricEs,
   maxDrawdownFromReturns,
-} from './quantmath.js';
-import { fetchIntradayBars } from './data.js';
-import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js';
-import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt } from './events.js';
-import { StockForecastChart } from './chart.js';
+} from './quantmath.js?v=20261214d';
+import { fetchIntradayBars } from './data.js?v=20261214d';
+import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261214d';
+import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt } from './events.js?v=20261214d';
+import { StockForecastChart } from './chart.js?v=20261214d';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -2547,6 +2547,14 @@ class StockPredictorApp {
       statusBadge.textContent = `Scanning ${focusSym} peers…`;
       statusBadge.className = 'badge info';
     }
+    // Never leave stale rows from a previous ticker visible under the new ticker heading
+    if (tbody.dataset.ticker !== focusSym) {
+      tbody.dataset.ticker = focusSym;
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-row">Scanning ${escapeHtml(focusSym)} peer pairs…</td></tr>`;
+      if (dispEl) {
+        dispEl.innerHTML = `<span class="muted">Scanning ${escapeHtml(focusSym)} 60m peer basket dispersion…</span>`;
+      }
+    }
     if (scanBtn) scanBtn.disabled = true;
 
     try {
@@ -2659,9 +2667,12 @@ class StockPredictorApp {
         statusBadge.className = `badge ${activeCount > 0 ? 'up' : watchCount > 0 ? 'warn' : 'neutral'}`;
       }
     } catch {
-      if (scanSeq === this.statArbSeq && statusBadge) {
-        statusBadge.textContent = 'Scan failed';
-        statusBadge.className = 'badge down';
+      if (scanSeq === this.statArbSeq) {
+        if (statusBadge) {
+          statusBadge.textContent = 'Scan failed';
+          statusBadge.className = 'badge down';
+        }
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-row">Stat-Arb scan for ${escapeHtml(focusSym)} failed. Click <strong>Rescan Pairs</strong> to retry.</td></tr>`;
       }
     } finally {
       if (scanSeq === this.statArbSeq && scanBtn) scanBtn.disabled = false;

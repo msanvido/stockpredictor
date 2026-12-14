@@ -17,7 +17,7 @@ import {
   garchForecast,
   fitGaussianHmm2State,
   hmmFilterStep,
-} from './quantmath.js';
+} from './quantmath.js?v=20261214d';
 
 export const TRADE_DEADZONE_PCT = 0.05; // 5 bps (0.05%) round-trip spread/slippage deadzone
 
