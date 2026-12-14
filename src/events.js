@@ -113,11 +113,62 @@ export function scoreHeadline(raw, symbol, companyName = '') {
   };
 }
 
-export function computeDaysToEarnings(earningsDateStr, nowMs = Date.now()) {
-  if (!earningsDateStr) return null;
-  const parsed = Date.parse(earningsDateStr);
-  if (!Number.isFinite(parsed)) return null;
-  return Math.ceil((parsed - nowMs) / (24 * 60 * 60 * 1000));
+const ET_DAY_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+export function computeDaysToEarnings(earningsInfoOrStr, nowMs = Date.now()) {
+  if (!earningsInfoOrStr) return null;
+  let targetIso = null;
+  if (typeof earningsInfoOrStr === 'object' && earningsInfoOrStr.isoDate) {
+    targetIso = earningsInfoOrStr.isoDate;
+  } else {
+    const str = typeof earningsInfoOrStr === 'object' ? earningsInfoOrStr.date : earningsInfoOrStr;
+    if (!str) return null;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(str.trim())) {
+      targetIso = str.trim();
+    } else {
+      const parsed = Date.parse(str);
+      if (!Number.isFinite(parsed)) return null;
+      const d = new Date(parsed);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      targetIso = `${y}-${m}-${day}`;
+    }
+  }
+
+  const todayEtIso = ET_DAY_FMT.format(new Date(nowMs)); // YYYY-MM-DD in ET
+  const [ty, tm, td] = targetIso.split('-').map(Number);
+  const [ny, nm, nd] = todayEtIso.split('-').map(Number);
+  const targetUtc = Date.UTC(ty, tm - 1, td);
+  const todayUtc = Date.UTC(ny, nm - 1, nd);
+  return Math.round((targetUtc - todayUtc) / (24 * 60 * 60 * 1000));
+}
+
+export function normalizeCorporateAction(action, symbol) {
+  const type = (action.type || 'ACTION').toUpperCase();
+  const isSplit = type === 'SPLIT';
+  const isDiv = type === 'DIVIDEND';
+  return {
+    id: action.id || `${type}-${action.time}`,
+    time: action.time,
+    title: action.title || `${symbol} ${type}`,
+    publisher: action.upcoming ? 'Nasdaq Calendar' : 'Corporate Action',
+    link: '',
+    category: isSplit ? 'SPLIT' : isDiv ? 'DIVIDEND' : 'CAPGAIN',
+    relevance: 1.0,
+    impact: isSplit ? 0.88 : isDiv ? 0.55 : 0.45,
+    sentiment: 0, // corporate actions widen vol/hazard without directional bias
+    manual: false,
+    isCorpAction: true,
+    upcoming: Boolean(action.upcoming),
+    amount: action.amount ?? null,
+    ratio: action.ratio ?? null,
+  };
 }
 
 /**
@@ -240,17 +291,34 @@ export async function fetchTickerEvents(symbol, customProxy = '') {
   }
 
   const companyName = payload?.companyName || sym;
-  const earningsDate = payload?.earningsDate || null;
-  const daysToEarnings = computeDaysToEarnings(earningsDate);
-  const events = (payload?.news || [])
+  const earnings = payload?.earnings || (payload?.earningsDate ? { date: payload.earningsDate } : null);
+  const earningsDate = earnings?.date || payload?.earningsDate || null;
+  const daysToEarnings = computeDaysToEarnings(earnings || earningsDate);
+  const dividendInfo = payload?.dividendInfo || null;
+  const corporateActions = (payload?.corporateActions || [])
+    .map((a) => normalizeCorporateAction(a, sym))
+    .sort((a, b) => b.time - a.time);
+
+  const newsEvents = (payload?.news || [])
     .map((item) => scoreHeadline(item, sym, companyName))
     .sort((a, b) => b.time - a.time);
+
+  // Include recent corporate actions (last 14 days or upcoming) in active causal events
+  const fourteenDaysMs = 14 * 24 * 60 * 60 * 1000;
+  const nowMs = Date.now();
+  const recentCorpEvents = corporateActions.filter(
+    (a) => a.upcoming || nowMs - a.time <= fourteenDaysMs
+  );
+  const events = [...recentCorpEvents, ...newsEvents].sort((a, b) => b.time - a.time);
 
   const result = {
     symbol: sym,
     companyName,
+    earnings,
     earningsDate,
     daysToEarnings,
+    dividendInfo,
+    corporateActions,
     events,
     fetchedAt: Date.now(),
   };

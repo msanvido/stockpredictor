@@ -277,22 +277,30 @@ export class StockForecastChart {
         const x = xForSlot(ev.barIdx - startIdx);
         const isBull = ev.sentiment > 0.1;
         const isBear = ev.sentiment < -0.1;
-        const strokeCol = ev.manual
+        const isDiv = ev.category === 'DIVIDEND';
+        const isSplit = ev.category === 'SPLIT';
+        const strokeCol = ev.manual || isSplit
           ? 'rgba(192, 132, 252, 0.55)'
+          : isDiv
+          ? 'rgba(20, 184, 166, 0.55)'
           : isBull
           ? 'rgba(52, 211, 153, 0.42)'
           : isBear
           ? 'rgba(251, 113, 133, 0.42)'
           : 'rgba(56, 189, 248, 0.42)';
-        const fillBg = ev.manual
+        const fillBg = ev.manual || isSplit
           ? 'rgba(168, 85, 247, 0.22)'
+          : isDiv
+          ? 'rgba(20, 184, 166, 0.20)'
           : isBull
           ? 'rgba(16, 185, 129, 0.18)'
           : isBear
           ? 'rgba(244, 63, 94, 0.18)'
           : 'rgba(56, 189, 248, 0.18)';
-        const textCol = ev.manual
+        const textCol = ev.manual || isSplit
           ? '#d8b4fe'
+          : isDiv
+          ? '#5eead4'
           : isBull
           ? '#34d399'
           : isBear
@@ -300,7 +308,7 @@ export class StockForecastChart {
           : '#7dd3fc';
 
         ctx.strokeStyle = strokeCol;
-        ctx.lineWidth = ev.manual ? 1.5 : 1.1;
+        ctx.lineWidth = ev.manual || isDiv || isSplit ? 1.5 : 1.1;
         ctx.setLineDash([2, 3]);
         ctx.beginPath();
         ctx.moveTo(x, priceTop + 20);
@@ -310,6 +318,10 @@ export class StockForecastChart {
         if (x - lastEvLabelX > 48) {
           const pillLabel = ev.manual
             ? 'SIM'
+            : isDiv
+            ? 'DIV'
+            : isSplit
+            ? 'SPLIT'
             : ev.category === 'EARNINGS'
             ? 'EARN'
             : isBull
