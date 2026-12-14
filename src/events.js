@@ -173,22 +173,89 @@ export function normalizeCorporateAction(action, symbol) {
 }
 
 /**
+ * Compute Post-Earnings Announcement Drift (PEAD — Ball & Brown 1968; Bernard & Thomas 1989)
+ * profile from the last 4 quarters of Yahoo earnings surprise history.
+ */
+export function computePeadProfile(earningsInfo) {
+  const hist = earningsInfo?.surpriseHistory || [];
+  const valid = hist.filter((q) => typeof q.surpriseRaw === 'number' && Number.isFinite(q.surpriseRaw));
+  if (!valid.length) {
+    return { beats: 0, misses: 0, total: 0, avgSurprisePct: 0, peadBias: 0, label: '' };
+  }
+  const beats = valid.filter((q) => q.surpriseRaw > 0.005).length;
+  const misses = valid.filter((q) => q.surpriseRaw < -0.005).length;
+  const avgRaw = valid.reduce((s, q) => s + q.surpriseRaw, 0) / valid.length;
+  const avgSurprisePct = avgRaw * 100;
+  // Subtle bounded PEAD directional bias in [-0.15, +0.15], weighted by consistency
+  const consistency = (beats - misses) / valid.length;
+  const peadBias = Math.max(-0.15, Math.min(0.15, Math.tanh(avgRaw * 4) * 0.10 + consistency * 0.05));
+  const label = `${beats}/${valid.length} beats (${avgSurprisePct >= 0 ? '+' : ''}${avgSurprisePct.toFixed(1)}% avg)`;
+  return { beats, misses, total: valid.length, avgSurprisePct, peadBias, label };
+}
+
+/**
  * Strictly causal event impulse at timestamp `barTimeMs`:
  * Only considers events published at or before `barTimeMs`.
  *  - Directional sentiment decays with ~35-minute half-life
+ *  - Priced-In Discounting (Fama 1970 / Catalyst Forecast Training 2026):
+ *    attenuates directional sentiment if the stock already moved in the headline's
+ *    direction (excess of benchmark beta) since 15m before publication, while
+ *    preserving full volatility / hazard expansion.
  *  - Volatility / changepoint intensity decays with ~90-minute half-life
  *  - Upcoming earnings within 2 trading days adds baseline pre-earnings vol & hazard boost
  */
-export function evaluateEventPulseAt(barTimeMs, scoredEvents = [], daysToEarnings = null) {
+export function evaluateEventPulseAt(
+  barTimeMs,
+  scoredEvents = [],
+  daysToEarnings = null,
+  priceContext = null
+) {
   const dirHalfLifeMs = 35 * 60 * 1000;
   const volHalfLifeMs = 90 * 60 * 1000;
   const maxAgeMs = 6 * 60 * 60 * 1000; // 6 hours
 
+  const bars = priceContext?.bars || null;
+  const barIdx = typeof priceContext?.barIdx === 'number' ? priceContext.barIdx : (bars ? bars.length - 1 : -1);
+  const benchByTime = priceContext?.benchByTime || null;
+  const beta = Number.isFinite(priceContext?.beta) ? Math.max(0.2, Math.min(2.5, priceContext.beta)) : 1.0;
+  const recentStd = Math.max(priceContext?.recentStd || 0.002, 0.0008);
+  const peadBias = Number.isFinite(priceContext?.peadBias) ? priceContext.peadBias : 0;
+
+  // Helper: strictly causal excess move from (eventTime - 15m) to barIdx
+  const computeExcessMoveSince = (evTimeMs) => {
+    if (!bars || barIdx <= 0) return 0;
+    const curBar = bars[barIdx];
+    if (!curBar || curBar.close <= 0) return 0;
+    const anchorTarget = evTimeMs - 15 * 60 * 1000;
+    // Walk backward causally from barIdx to find pre-event anchor bar
+    let anchorIdx = Math.max(0, barIdx - 1);
+    for (let j = barIdx - 1; j >= Math.max(0, barIdx - 80); j--) {
+      anchorIdx = j;
+      if (bars[j].time <= anchorTarget) break;
+    }
+    const anchorBar = bars[anchorIdx];
+    if (!anchorBar || anchorBar.close <= 0) return 0;
+    const stockRet = Math.log(curBar.close / anchorBar.close);
+
+    let benchRet = 0;
+    if (benchByTime) {
+      const bCur = benchByTime.get(curBar.time);
+      const bAnc = benchByTime.get(anchorBar.time);
+      if (bCur && bAnc && bCur.close > 0 && bAnc.close > 0) {
+        benchRet = Math.log(bCur.close / bAnc.close);
+      }
+    }
+    return stockRet - beta * benchRet;
+  };
+
+  let rawSentimentSum = 0;
   let sentimentSum = 0;
   let intensitySum = 0;
   let peakIntensity = 0;
   let activeCount = 0;
   let latestEvent = null;
+  let pricedInWeightSum = 0;
+  let pricedInWeighted = 0;
 
   for (const ev of scoredEvents) {
     if (!ev || ev.time > barTimeMs) continue; // strictly causal!
@@ -199,7 +266,24 @@ export function evaluateEventPulseAt(barTimeMs, scoredEvents = [], daysToEarning
     const volDecay = Math.exp((-Math.LN2 * ageMs) / volHalfLifeMs);
 
     const wInt = ev.impact * volDecay;
-    sentimentSum += ev.sentiment * ev.impact * dirDecay;
+    const rawDirContrib = ev.sentiment * ev.impact * dirDecay;
+
+    // Priced-In Attenuation: if stock already moved in the news direction, discount chasing
+    let pricedIn = 0;
+    if (Math.abs(ev.sentiment) > 0.08 && bars && barIdx > 0 && !(ev.manual && ageMs < 60_000)) {
+      const excessMove = computeExcessMoveSince(ev.time);
+      const alignedMove = Math.sign(ev.sentiment) * excessMove;
+      if (alignedMove > 0) {
+        const expectedCatalystMove = Math.max(recentStd * 2.4 * (0.6 + ev.impact), 0.003);
+        pricedIn = Math.max(0, Math.min(0.90, alignedMove / (expectedCatalystMove * 1.45)));
+      }
+      const wDir = Math.abs(rawDirContrib);
+      pricedInWeighted += pricedIn * wDir;
+      pricedInWeightSum += wDir;
+    }
+
+    rawSentimentSum += rawDirContrib;
+    sentimentSum += rawDirContrib * (1 - pricedIn);
     intensitySum += wInt;
     if (wInt > peakIntensity) peakIntensity = wInt;
     if (volDecay > 0.2) activeCount += 1;
@@ -219,12 +303,19 @@ export function evaluateEventPulseAt(barTimeMs, scoredEvents = [], daysToEarning
     earningsProximityBoost = daysToEarnings <= 0 ? 0.55 : daysToEarnings === 1 ? 0.35 : 0.20;
   }
 
+  // Blend subtle PEAD prior when stock has a consistent earnings surprise track record
+  const peadContrib = earningsProximityBoost > 0 ? peadBias * 0.8 : peadBias * 0.25;
   const intensity = Math.min(1.5, dampedNewsIntensity + earningsProximityBoost);
-  const sentiment = Math.tanh(sentimentSum);
+  const rawSentiment = Math.tanh(rawSentimentSum + peadContrib);
+  const sentiment = Math.tanh(sentimentSum + peadContrib);
+  const pricedInRatio = pricedInWeightSum > 1e-6 ? pricedInWeighted / pricedInWeightSum : 0;
 
   return {
     intensity, // [0, 1.5] drives BOCPD hazard & uncertainty cone widening
-    sentiment, // [-1, +1] drives BOCPD reset prior tilt & short-horizon drift
+    sentiment, // [-1, +1] priced-in adjusted directional pulse
+    rawSentiment,
+    pricedInRatio, // [0, 0.90] fraction of active directional news already priced into stock
+    peadContrib,
     activeCount,
     earningsProximityBoost,
     latestEvent,

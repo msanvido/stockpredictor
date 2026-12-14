@@ -1,4 +1,4 @@
-import { BOCPDModel } from './bocpd.js?v=20261214d';
+import { BOCPDModel } from './bocpd.js?v=20261214f';
 import {
   EMATrendModel,
   AR1MeanReversionModel,
@@ -9,8 +9,9 @@ import {
   HorizonAdaptiveWeighter,
   TRADE_DEADZONE_PCT,
   evaluateDirectionalOutcome,
+  enrichModelQuantiles,
   buildEnsembleForecast,
-} from './models.js?v=20261214d';
+} from './models.js?v=20261214f';
 import {
   sharpeRatio,
   sharpeTStat,
@@ -21,11 +22,15 @@ import {
   parametricVar,
   parametricEs,
   maxDrawdownFromReturns,
-} from './quantmath.js?v=20261214d';
-import { fetchIntradayBars } from './data.js?v=20261214d';
-import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261214d';
-import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt } from './events.js?v=20261214d';
-import { StockForecastChart } from './chart.js?v=20261214d';
+  multiQuantilePinballLoss,
+  brierScore,
+  forecastSkillScore,
+  informationRatio,
+} from './quantmath.js?v=20261214f';
+import { fetchIntradayBars } from './data.js?v=20261214f';
+import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261214f';
+import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261214f';
+import { StockForecastChart } from './chart.js?v=20261214f';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -207,6 +212,7 @@ class StockPredictorApp {
     this.corporateActions = [];
     this.dividendInfo = null;
     this.earningsInfo = null;
+    this.peadProfile = { beats: 0, misses: 0, total: 0, avgSurprisePct: 0, peadBias: 0, label: '' };
     this.eventsUnavailable = false;
     this.eventsFilter = 'all'; // 'all' | 'news' | 'corp'
     this.manualEventsByTicker = new Map();
@@ -670,6 +676,7 @@ class StockPredictorApp {
       this.corporateActions = eventsData?.corporateActions || [];
       this.dividendInfo = eventsData?.dividendInfo || null;
       this.earningsInfo = eventsData?.earnings || null;
+      this.peadProfile = computePeadProfile(this.earningsInfo);
       this.eventsUnavailable = Boolean(eventsData?.liveUnavailable);
       this.companyName = eventsData?.companyName || symbol;
       this.earningsDate = eventsData?.earningsDate || null;
@@ -758,7 +765,14 @@ class StockPredictorApp {
 
       if (i > 0) {
         const logRet = Math.log(bar.close / this.visibleBars[i - 1].close);
-        latestEventPulse = evaluateEventPulseAt(bar.time, activeEvents, this.daysToEarnings);
+        latestEventPulse = evaluateEventPulseAt(bar.time, activeEvents, this.daysToEarnings, {
+          bars: this.visibleBars,
+          barIdx: i,
+          benchByTime: this.benchByTime,
+          beta: this.crossAsset.ready ? this.crossAsset.beta : 1.0,
+          recentStd: latestState?.predStd || initVol || 0.002,
+          peadBias: this.peadProfile?.peadBias || 0,
+        });
         latestState = this.bocpd.update(logRet, {
           relVol: flow.relVol,
           orderFlow: flow.pressure,
@@ -824,14 +838,16 @@ class StockPredictorApp {
 
   recordPredictionsAtBar(barIdx, bar, volScale, predStd = 0.002) {
     const specs = buildHorizonSpecs(bar.time);
-    const bFc = this.bocpd.forecast(bar.close, specs);
-    const eFc = this.ema.forecast(bar.close, specs, volScale, this.volumeAdaptive);
-    const aFc = this.ar1.forecast(bar.close, specs);
-    const fFc = this.orderFlow.forecast(bar.close, specs, predStd);
-    const ougFc = this.ouGarch.forecast(bar.close, specs);
-    const hmmFc = this.hmm.forecast(bar.close, specs);
+    const bFc = enrichModelQuantiles(bar.close, this.bocpd.forecast(bar.close, specs), predStd);
+    const eFc = enrichModelQuantiles(bar.close, this.ema.forecast(bar.close, specs, volScale, this.volumeAdaptive), predStd);
+    const aFc = enrichModelQuantiles(bar.close, this.ar1.forecast(bar.close, specs), predStd);
+    const fFc = enrichModelQuantiles(bar.close, this.orderFlow.forecast(bar.close, specs, predStd), predStd);
+    const ougFc = enrichModelQuantiles(bar.close, this.ouGarch.forecast(bar.close, specs), predStd);
+    const hmmFc = enrichModelQuantiles(bar.close, this.hmm.forecast(bar.close, specs), predStd);
     const useMarketBeta = this.crossAsset.ready;
-    const mbetaFc = useMarketBeta ? this.crossAsset.forecast(bar.close, specs, predStd) : null;
+    const mbetaFc = useMarketBeta
+      ? enrichModelQuantiles(bar.close, this.crossAsset.forecast(bar.close, specs, predStd), predStd)
+      : null;
     const weightsByHorizon = this.weighter.getAllWeights(this.volumeAdaptive, useMarketBeta);
 
     const ensInputs = {
@@ -843,7 +859,7 @@ class StockPredictorApp {
       'EMA+Vol': eFc,
       'AR(1)': aFc,
     };
-    const ensFc = buildEnsembleForecast(bar.close, ensInputs, specs, weightsByHorizon);
+    const ensFc = buildEnsembleForecast(bar.close, ensInputs, specs, weightsByHorizon, predStd);
 
     const modelMap = {
       BOCPD: bFc,
@@ -857,23 +873,33 @@ class StockPredictorApp {
     };
 
     const baseModels = Object.keys(ensInputs);
+    const benchOriginClose = this.benchByTime.get(bar.time)?.close ?? null;
+    const stockBeta = this.crossAsset.ready && Number.isFinite(this.crossAsset.beta)
+      ? Math.max(0.2, Math.min(2.5, this.crossAsset.beta))
+      : 1.0;
 
     for (const [modelName, fc] of Object.entries(modelMap)) {
       for (const h of specs) {
         const item = fc[h.key];
         if (!item) continue;
-        let agreeCount = null;
-        let totalBase = null;
-        if (modelName === 'Ensemble') {
-          const dirs = baseModels.map((m) => ensInputs[m]?.[h.key]?.direction).filter(Boolean);
-          totalBase = dirs.length;
-          agreeCount = dirs.filter((d) => d === item.direction).length;
-        }
+        const dirs = baseModels.map((m) => ensInputs[m]?.[h.key]?.direction).filter(Boolean);
+        const totalBase = dirs.length;
+        const upVotes = dirs.filter((d) => d === 'UP').length;
+        const majorityDir = upVotes * 2 >= totalBase ? 'UP' : 'DOWN';
+        const majorityShare = Math.max(upVotes, totalBase - upVotes) / Math.max(1, totalBase);
+        const agreeCount = modelName === 'Ensemble'
+          ? dirs.filter((d) => d === item.direction).length
+          : null;
+        // Contrarian call: model disagrees with clear >=57% majority consensus of base models
+        const isContrarian = majorityShare >= 0.57 && item.direction !== majorityDir;
+
         this.predictions.push({
           id: `${barIdx}-${modelName}-${h.key}`,
           originIdx: barIdx,
           originTime: bar.time,
           originPrice: bar.close,
+          benchOriginClose,
+          stockBeta,
           horizonKey: h.key,
           horizonLabel: h.label,
           horizonSteps: h.steps,
@@ -884,13 +910,23 @@ class StockPredictorApp {
           actualTime: null,
           model: modelName,
           predPrice: item.price,
+          p10Price: item.p10 ?? item.price,
+          p50Price: item.p50 ?? item.price,
+          p90Price: item.p90 ?? item.price,
+          probUp: item.probUp ?? 0.5,
           predDir: item.direction,
+          majorityDir,
+          isContrarian,
           inDeadzone: Boolean(item.inDeadzone),
           agreeCount,
           totalBase,
           actualPrice: null,
           correct: null,
           outcome: null,
+          pinballPct: null,
+          pinballBasePct: null,
+          brier: null,
+          idioEdgePct: null,
           expired: false,
         });
       }
@@ -899,6 +935,7 @@ class StockPredictorApp {
 
   scorePendingPredictions(barIdx, bar) {
     const maxLateMs = 5 * 60 * 1000; // allow at most 1 missed 5m bar; expire overnight/large gaps
+    const benchActualClose = this.benchByTime.get(bar.time)?.close ?? null;
     for (const p of this.predictions) {
       if (p.outcome !== null || p.expired) continue;
       if (bar.time >= p.targetTime) {
@@ -913,8 +950,27 @@ class StockPredictorApp {
         p.outcome = outcome;
         p.correct = outcome.correct;
 
+        // Proper Scoring Rules: P10/P50/P90 Pinball Loss & Brier Score vs. No-Skill Baseline
+        const actRetPct = ((bar.close / p.originPrice) - 1) * 100;
+        const p10Pct = ((p.p10Price / p.originPrice) - 1) * 100;
+        const p50Pct = ((p.p50Price / p.originPrice) - 1) * 100;
+        const p90Pct = ((p.p90Price / p.originPrice) - 1) * 100;
+        p.pinballPct = multiQuantilePinballLoss(actRetPct, p10Pct, p50Pct, p90Pct);
+        p.pinballBasePct = 0.5 * Math.abs(actRetPct);
+        p.brier = outcome.outcomeType === 'flat' ? null : brierScore(p.probUp, actRetPct > 0);
+
+        // Idiosyncratic (Factor-Neutral) Directional Edge net of benchmark beta (QQQ/SPY)
+        if (p.benchOriginClose && benchActualClose && p.benchOriginClose > 0) {
+          const benchRetPct = ((benchActualClose / p.benchOriginClose) - 1) * 100;
+          const idioRetPct = actRetPct - (p.stockBeta || 1.0) * benchRetPct;
+          const dirSign = p.predDir === 'UP' ? 1 : -1;
+          p.idioEdgePct = dirSign * idioRetPct;
+        }
+
         if (p.model !== 'Ensemble' && outcome.outcomeType !== 'flat') {
-          this.weighter.observe(p.horizonKey, p.model, outcome.asymLossPct);
+          // Calibrated Hedge loss: 70% Asymmetric Directional Loss + 30% Quantile Pinball Loss
+          const calibratedLoss = 0.70 * outcome.asymLossPct + 0.30 * p.pinballPct;
+          this.weighter.observe(p.horizonKey, p.model, calibratedLoss);
         }
 
         if (p.model === 'Ensemble' && p.horizonKey === '15m') {
@@ -972,7 +1028,14 @@ class StockPredictorApp {
     const flow = this.orderFlow.update(nextBar);
     this.ema.update(nextBar.close, this.volumeAdaptive ? flow.relVol : 1.0);
     const logRet = Math.log(nextBar.close / prevBar.close);
-    const evPulse = evaluateEventPulseAt(nextBar.time, this.getAllActiveEvents(), this.daysToEarnings);
+    const evPulse = evaluateEventPulseAt(nextBar.time, this.getAllActiveEvents(), this.daysToEarnings, {
+      bars: this.visibleBars,
+      barIdx: i,
+      benchByTime: this.benchByTime,
+      beta: this.crossAsset.ready ? this.crossAsset.beta : 1.0,
+      recentStd: this.lastState?.predStd || 0.002,
+      peadBias: this.peadProfile?.peadBias || 0,
+    });
     this.lastEventPulse = evPulse;
     const state = this.bocpd.update(logRet, {
       relVol: flow.relVol,
@@ -1049,14 +1112,16 @@ class StockPredictorApp {
 
     const specs = buildHorizonSpecs(lastBar.time);
     const eodSpec = specs.find((h) => h.key === 'eod');
-    const bocpdFc = this.bocpd.forecast(lastBar.close, specs);
-    const emaFc = this.ema.forecast(lastBar.close, specs, volScale, this.volumeAdaptive);
-    const ar1Fc = this.ar1.forecast(lastBar.close, specs);
-    const orderFlowFc = this.orderFlow.forecast(lastBar.close, specs, latestState.predStd);
-    const ouGarchFc = this.ouGarch.forecast(lastBar.close, specs);
-    const hmmFc = this.hmm.forecast(lastBar.close, specs);
+    const bocpdFc = enrichModelQuantiles(lastBar.close, this.bocpd.forecast(lastBar.close, specs), latestState.predStd);
+    const emaFc = enrichModelQuantiles(lastBar.close, this.ema.forecast(lastBar.close, specs, volScale, this.volumeAdaptive), latestState.predStd);
+    const ar1Fc = enrichModelQuantiles(lastBar.close, this.ar1.forecast(lastBar.close, specs), latestState.predStd);
+    const orderFlowFc = enrichModelQuantiles(lastBar.close, this.orderFlow.forecast(lastBar.close, specs, latestState.predStd), latestState.predStd);
+    const ouGarchFc = enrichModelQuantiles(lastBar.close, this.ouGarch.forecast(lastBar.close, specs), latestState.predStd);
+    const hmmFc = enrichModelQuantiles(lastBar.close, this.hmm.forecast(lastBar.close, specs), latestState.predStd);
     const useMarketBeta = this.crossAsset.ready;
-    const marketBetaFc = useMarketBeta ? this.crossAsset.forecast(lastBar.close, specs, latestState.predStd) : null;
+    const marketBetaFc = useMarketBeta
+      ? enrichModelQuantiles(lastBar.close, this.crossAsset.forecast(lastBar.close, specs, latestState.predStd), latestState.predStd)
+      : null;
     const weightsByHorizon = this.weighter.getAllWeights(this.volumeAdaptive, useMarketBeta);
     const activeHorizonWeights = weightsByHorizon[this.errorHorizonKey] || weightsByHorizon['15m'];
 
@@ -1072,7 +1137,8 @@ class StockPredictorApp {
         'AR(1)': ar1Fc,
       },
       specs,
-      weightsByHorizon
+      weightsByHorizon,
+      latestState.predStd
     );
 
     // 1. Price KPI (with real-time price & full date/time)
@@ -1275,8 +1341,8 @@ class StockPredictorApp {
           </div>
         </div>
         <div class="hc-consensus">
-          <span>Model consensus</span>
-          <span class="${agreeCount === totalBase ? (isUp ? 'text-up' : 'text-down') : ''}">${agreeLabel}</span>
+          <span>P(UP) ${Math.round((ens.probUp ?? 0.5) * 100)}% · ${agreeLabel}</span>
+          <span class="muted">P10–90 $${(ens.p10 ?? boc.lower1).toFixed(2)}–$${(ens.p90 ?? boc.upper1).toFixed(2)}</span>
         </div>
         <div class="hc-risk">
           <span>95% VaR -${var95Pct.toFixed(2)}%</span>
@@ -1496,9 +1562,14 @@ class StockPredictorApp {
 
     if (winner) {
       const dotCls = MODEL_COLORS[winner.model] || 'price';
-      winName.innerHTML = `<i class="dot ${dotCls}"></i>★ ${winner.model}`;
-
       const wFc = allForecasts[winner.model]?.[hKey];
+      const isWinnerContrarian =
+        wFc && ensFc?.majorityDir && (ensFc.majorityShare ?? 0) >= 0.57 && wFc.direction !== ensFc.majorityDir;
+      const contrarianPill = isWinnerContrarian
+        ? ' <span class="badge contrarian-tag" title="Past-window winner disagrees with base-model majority consensus">⚡ CONTRARIAN</span>'
+        : '';
+      winName.innerHTML = `<i class="dot ${dotCls}"></i>★ ${winner.model}${contrarianPill}`;
+
       if (wFc) {
         const wUp = wFc.direction === 'UP';
         winCallBadge.textContent = `Calls ${wUp ? 'LONG ▲' : 'SHORT ▼'} $${wFc.price.toFixed(2)}`;
@@ -1686,6 +1757,96 @@ class StockPredictorApp {
     }
     document.getElementById('riskFootText').textContent =
       `95% VaR -${var95.toFixed(2)}% · ES -${es95.toFixed(2)}% · MaxDD -${mddPct.toFixed(2)}%`;
+
+    // 5. Proper Scoring Rules: Murphy Forecast Skill Score (Pinball P10/P50/P90 + Brier P(UP))
+    const ensResolved = this.predictions.filter((p) => {
+      if (p.model !== 'Ensemble' || p.horizonKey !== this.errorHorizonKey || !p.outcome) return false;
+      if (this.sideFilter === 'long' && p.outcome.side !== 'LONG') return false;
+      if (this.sideFilter === 'short' && p.outcome.side !== 'SHORT') return false;
+      return true;
+    });
+    const skillBadge = document.getElementById('skillHorizonBadge');
+    const skillValEl = document.getElementById('skillScoreVal');
+    const skillSplitEl = document.getElementById('skillSplitBadge');
+    const skillFootEl = document.getElementById('skillFootText');
+    if (skillBadge) skillBadge.textContent = `${hLabel} · n=${ensResolved.length}`;
+    if (ensResolved.length >= 4 && skillValEl) {
+      const pbModel = ensResolved.reduce((s, p) => s + (p.pinballPct ?? 0), 0) / ensResolved.length;
+      const pbBase = ensResolved.reduce((s, p) => s + (p.pinballBasePct ?? 0), 0) / ensResolved.length;
+      const pinballSkill = forecastSkillScore(pbModel, pbBase);
+
+      const brierRows = ensResolved.filter((p) => typeof p.brier === 'number');
+      const brModel = brierRows.length
+        ? brierRows.reduce((s, p) => s + p.brier, 0) / brierRows.length
+        : 0.25;
+      const brierSkill = forecastSkillScore(brModel, 0.25);
+      const blendedSkill = 0.6 * pinballSkill + 0.4 * brierSkill;
+
+      skillValEl.textContent = `${blendedSkill >= 0 ? '+' : ''}${blendedSkill.toFixed(1)}%`;
+      if (skillSplitEl) {
+        skillSplitEl.textContent = `Pinball ${pinballSkill >= 0 ? '+' : ''}${pinballSkill.toFixed(0)}% · Brier ${brierSkill >= 0 ? '+' : ''}${brierSkill.toFixed(0)}%`;
+        skillSplitEl.className = `badge ${blendedSkill > 2 ? 'up' : blendedSkill < -5 ? 'down' : 'neutral'}`;
+      }
+      if (skillFootEl) {
+        skillFootEl.textContent = `Pinball ${pbModel.toFixed(3)}% (base ${pbBase.toFixed(3)}%) · Brier ${brModel.toFixed(3)}`;
+      }
+    } else if (skillValEl) {
+      skillValEl.textContent = 'Warming up';
+      if (skillSplitEl) {
+        skillSplitEl.textContent = 'Pinball — · Brier —';
+        skillSplitEl.className = 'badge neutral';
+      }
+    }
+
+    // 6. Contrarian vs. Consensus Tracker & Factor-Neutral Idiosyncratic Alpha (IR)
+    const idioRows = ensResolved.filter((p) => typeof p.idioEdgePct === 'number' && p.outcome.outcomeType !== 'flat');
+    const idioStats = informationRatio(idioRows.map((p) => p.idioEdgePct));
+    const baseResolved = this.predictions.filter((p) => {
+      if (p.model === 'Ensemble' || p.horizonKey !== this.errorHorizonKey || !p.outcome || p.correct === null) return false;
+      if (this.sideFilter === 'long' && p.outcome.side !== 'LONG') return false;
+      if (this.sideFilter === 'short' && p.outcome.side !== 'SHORT') return false;
+      return true;
+    });
+    const contrarianRows = baseResolved.filter((p) => p.isContrarian);
+    const consensusRows = baseResolved.filter((p) => !p.isContrarian);
+    const cHit = contrarianRows.length
+      ? (contrarianRows.filter((p) => p.correct === true).length / contrarianRows.length) * 100
+      : null;
+    const mHit = consensusRows.length
+      ? (consensusRows.filter((p) => p.correct === true).length / consensusRows.length) * 100
+      : null;
+
+    const cRegimeBadge = document.getElementById('contrarianRegimeBadge');
+    const idioIrEl = document.getElementById('idioIrVal');
+    const idioEdgeEl = document.getElementById('idioEdgeBadge');
+    const cFootEl = document.getElementById('contrarianFootText');
+    if (idioIrEl) {
+      idioIrEl.textContent = idioStats.n >= 4 ? `IR ${idioStats.ir >= 0 ? '+' : ''}${idioStats.ir.toFixed(2)}` : 'IR —';
+    }
+    if (idioEdgeEl) {
+      if (idioStats.n >= 4) {
+        idioEdgeEl.textContent = `Idio ${idioStats.mean >= 0 ? '+' : ''}${idioStats.mean.toFixed(3)}%`;
+        idioEdgeEl.className = `badge ${idioStats.mean > 0 ? 'up' : idioStats.mean < 0 ? 'down' : 'neutral'}`;
+      } else {
+        idioEdgeEl.textContent = `vs ${this.benchSymbol} —`;
+        idioEdgeEl.className = 'badge neutral';
+      }
+    }
+    if (cRegimeBadge) {
+      if (cHit !== null && mHit !== null && contrarianRows.length >= 5) {
+        const contrarianLeads = cHit > mHit + 2;
+        cRegimeBadge.textContent = contrarianLeads ? '⚡ Contrarian Wins' : 'Consensus Wins';
+        cRegimeBadge.className = `badge ${contrarianLeads ? 'cat-manual' : 'info'}`;
+      } else {
+        cRegimeBadge.textContent = `Neutral vs ${this.benchSymbol}`;
+        cRegimeBadge.className = 'badge neutral';
+      }
+    }
+    if (cFootEl) {
+      const cStr = cHit !== null ? `Contrarian ${cHit.toFixed(0)}% (${contrarianRows.length})` : 'Contrarian —';
+      const mStr = mHit !== null ? `Consensus ${mHit.toFixed(0)}%` : 'Consensus —';
+      cFootEl.textContent = `${cStr} vs ${mStr} · Net of ${this.benchSymbol} β`;
+    }
   }
 
   computeSideStats(entries) {
@@ -1758,6 +1919,10 @@ class StockPredictorApp {
       let totalCorrect = 0;
       let totalScored = 0;
       let asymLossSum = 0;
+      let pbSum = 0;
+      let pbBaseSum = 0;
+      let brSum = 0;
+      let brCount = 0;
       const dirRets = [];
       const byHorizon = {};
       for (const hKey of HORIZON_KEYS) {
@@ -1771,6 +1936,12 @@ class StockPredictorApp {
         const corr = subset.filter((p) => p.correct === true).length;
         for (const p of subset) {
           asymLossSum += p.outcome.asymLossPct;
+          pbSum += p.pinballPct ?? 0;
+          pbBaseSum += p.pinballBasePct ?? 0;
+          if (typeof p.brier === 'number') {
+            brSum += p.brier;
+            brCount += 1;
+          }
           dirRets.push(p.outcome.directionalEdgePct / 100);
         }
         totalCorrect += corr;
@@ -1779,12 +1950,18 @@ class StockPredictorApp {
       }
       const sr = dirRets.length >= 5 ? sharpeRatio(dirRets, 0) : 0;
       const tStat = dirRets.length >= 5 ? sharpeTStat(sr, dirRets.length) : null;
+      const skillScore =
+        totalScored >= 4 && pbBaseSum > 1e-6
+          ? 0.6 * forecastSkillScore(pbSum / totalScored, pbBaseSum / totalScored) +
+            0.4 * (brCount > 0 ? forecastSkillScore(brSum / brCount, 0.25) : 0)
+          : null;
       return {
         model: m,
         byHorizon,
         totalCorrect,
         totalScored,
         asymLossPct: totalScored > 0 ? asymLossSum / totalScored : null,
+        skillScore,
         tStat,
         overallRate: totalScored > 0 ? totalCorrect / totalScored : -1,
       };
@@ -1855,6 +2032,13 @@ class StockPredictorApp {
 
       if (s.asymLossPct !== null) {
         cells += `<td>${s.asymLossPct.toFixed(2)}%</td>`;
+      } else {
+        cells += `<td><span class="muted">—</span></td>`;
+      }
+
+      if (s.skillScore !== null) {
+        const skCls = s.skillScore > 1 ? 'text-up' : s.skillScore < -2 ? 'text-down' : 'muted';
+        cells += `<td class="${skCls}">${s.skillScore >= 0 ? '+' : ''}${s.skillScore.toFixed(1)}%</td>`;
       } else {
         cells += `<td><span class="muted">—</span></td>`;
       }
@@ -2071,6 +2255,9 @@ class StockPredictorApp {
           } else if (eInfo?.lastYearEps) {
             bits.push(`Prior Yr ${escapeHtml(eInfo.lastYearEps)}`);
           }
+          if (this.peadProfile?.total >= 2) {
+            bits.push(`PEAD ${escapeHtml(this.peadProfile.label)}`);
+          }
           if (isImminent) bits.push('Pre-earnings vol boost active');
           earnSub = bits.join(' · ') || 'Scheduled report';
         }
@@ -2135,8 +2322,15 @@ class StockPredictorApp {
       }
     }
 
-    // Active causal event pulse summary
-    const pulse = evaluateEventPulseAt(refTimeMs, allEvents, this.daysToEarnings);
+    // Active causal event pulse summary (with Priced-In discounting telemetry)
+    const pulse = evaluateEventPulseAt(refTimeMs, allEvents, this.daysToEarnings, {
+      bars: this.visibleBars,
+      barIdx: this.visibleBars.length - 1,
+      benchByTime: this.benchByTime,
+      beta: this.crossAsset.ready ? this.crossAsset.beta : 1.0,
+      recentStd: this.lastState?.predStd || 0.002,
+      peadBias: this.peadProfile?.peadBias || 0,
+    });
     if (pulseBadge) {
       if (pulse.intensity > 0.05) {
         const coneMult = (1 + 0.30 * Math.min(1.5, pulse.intensity)).toFixed(2);
@@ -2144,7 +2338,9 @@ class StockPredictorApp {
           pulse.sentiment > 0.12 ? 'Bullish' : pulse.sentiment < -0.12 ? 'Bearish' : 'Vol Shock';
         const cls =
           pulse.sentiment > 0.12 ? 'up' : pulse.sentiment < -0.12 ? 'down' : 'warn';
-        pulseBadge.textContent = `Pulse: ${dirLabel} (${pulse.sentiment >= 0 ? '+' : ''}${pulse.sentiment.toFixed(2)}) · Cone ×${coneMult}`;
+        const pricedInTag =
+          pulse.pricedInRatio >= 0.15 ? ` · Priced-In ${Math.round(pulse.pricedInRatio * 100)}%` : '';
+        pulseBadge.textContent = `Pulse: ${dirLabel} (${pulse.sentiment >= 0 ? '+' : ''}${pulse.sentiment.toFixed(2)})${pricedInTag} · Cone ×${coneMult}`;
         pulseBadge.className = `badge ${cls}`;
       } else {
         pulseBadge.textContent = 'Quiet News · Cone ×1.00';

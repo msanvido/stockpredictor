@@ -1060,6 +1060,15 @@
     margin-inline-start: 4px;
   }
 
+  .badge.contrarian-tag {
+    background: rgba(168, 85, 247, 0.2);
+    color: #d8b4fe;
+    border: 1px solid rgba(168, 85, 247, 0.45);
+    font-size: 0.64rem;
+    padding-block: 2px;
+    padding-inline: 6px;
+  }
+
   /* Chart Panel */
   .chart-panel {
     padding-block: 16px 14px;

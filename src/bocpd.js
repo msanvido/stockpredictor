@@ -285,12 +285,22 @@ export class BOCPDModel {
       const logRetK = last.predMean * effDriftK + eventImpulseK;
       const logStdK = last.predStd * Math.sqrt(k) * volMult;
       const meanPrice = currentPrice * Math.exp(logRetK);
+      // Student-t heavy-tail adjusted 10th / 90th quantile factor (~1.36 vs 1.28 Gaussian)
+      const q90Z = 1.36;
+      const zProb = logRetK / Math.max(logStdK * 1.2, 1e-5);
+      // Fast logistic approximation to calibrated P(UP) (avoids circular import)
+      const probUp = Math.max(0.08, Math.min(0.92, 1 / (1 + Math.exp(-1.702 * zProb))));
       out[key] = {
         key,
         steps: k,
         minutes: k * 5,
         label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
         price: meanPrice,
+        p10: currentPrice * Math.exp(logRetK - q90Z * logStdK),
+        p50: meanPrice,
+        p90: currentPrice * Math.exp(logRetK + q90Z * logStdK),
+        sigmaK: logStdK,
+        probUp,
         upper1: currentPrice * Math.exp(logRetK + logStdK),
         lower1: currentPrice * Math.exp(logRetK - logStdK),
         upper2: currentPrice * Math.exp(logRetK + 2 * logStdK),

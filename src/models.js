@@ -17,7 +17,9 @@ import {
   garchForecast,
   fitGaussianHmm2State,
   hmmFilterStep,
-} from './quantmath.js?v=20261214d';
+  Z_90,
+  calibratedProbUp,
+} from './quantmath.js?v=20261214f';
 
 export const TRADE_DEADZONE_PCT = 0.05; // 5 bps (0.05%) round-trip spread/slippage deadzone
 
@@ -860,11 +862,31 @@ export class HorizonAdaptiveWeighter {
   }
 }
 
+export function enrichModelQuantiles(currentPrice, fc, basePredStd = 0.002) {
+  if (!fc || !currentPrice) return fc;
+  const safeBase = Math.max(basePredStd || 0.002, 1e-4);
+  for (const item of Object.values(fc)) {
+    if (!item || !Number.isFinite(item.price)) continue;
+    const k = Math.max(1, item.steps || 1);
+    const logRetK = Math.log(Math.max(item.price, 1e-6) / currentPrice);
+    const sigmaK = Number.isFinite(item.sigmaK) && item.sigmaK > 0
+      ? item.sigmaK
+      : safeBase * Math.sqrt(k);
+    if (!Number.isFinite(item.p10)) item.p10 = currentPrice * Math.exp(logRetK - Z_90 * sigmaK);
+    if (!Number.isFinite(item.p50)) item.p50 = item.price;
+    if (!Number.isFinite(item.p90)) item.p90 = currentPrice * Math.exp(logRetK + Z_90 * sigmaK);
+    if (!Number.isFinite(item.sigmaK)) item.sigmaK = sigmaK;
+    if (!Number.isFinite(item.probUp)) item.probUp = calibratedProbUp(logRetK, sigmaK);
+  }
+  return fc;
+}
+
 export function buildEnsembleForecast(
   currentPrice,
   modelForecasts,
   horizons = [1, 3, 6, 12],
-  weightsByHorizon = null
+  weightsByHorizon = null,
+  fallbackPredStd = 0.002
 ) {
   const out = {};
   const availableModels = Object.keys(modelForecasts).filter((m) => modelForecasts[m]);
@@ -880,16 +902,41 @@ export function buildEnsembleForecast(
 
     let weightedPrice = 0;
     let weightSum = 0;
+    const members = [];
     for (const m of availableModels) {
       const fc = modelForecasts[m]?.[key];
       if (!fc || !Number.isFinite(fc.price)) continue;
       const w = wMap?.[m] ?? 1 / availableModels.length;
+      const logRet = Math.log(Math.max(fc.price, 1e-6) / currentPrice);
+      const sig = Number.isFinite(fc.sigmaK) && fc.sigmaK > 0
+        ? fc.sigmaK
+        : Math.max(fallbackPredStd, 1e-4) * Math.sqrt(k);
+      members.push({ model: m, w, price: fc.price, logRet, sig, dir: fc.direction });
       weightedPrice += w * fc.price;
       weightSum += w;
     }
     if (weightSum <= 0) continue;
 
     const price = weightedPrice / weightSum;
+    const ensLogRet = Math.log(Math.max(price, 1e-6) / currentPrice);
+
+    // Law of total variance: blend within-model variance + cross-model disagreement variance
+    let withinVar = 0;
+    let betweenVar = 0;
+    let upCount = 0;
+    for (const mem of members) {
+      const nw = mem.w / weightSum;
+      withinVar += nw * mem.sig * mem.sig;
+      betweenVar += nw * (mem.logRet - ensLogRet) ** 2;
+      if (mem.dir === 'UP') upCount += 1;
+    }
+    const ensSigmaK = Math.sqrt(Math.max(withinVar + betweenVar, 1e-10));
+    const p10 = currentPrice * Math.exp(ensLogRet - Z_90 * ensSigmaK);
+    const p90 = currentPrice * Math.exp(ensLogRet + Z_90 * ensSigmaK);
+    const probUp = calibratedProbUp(ensLogRet, ensSigmaK);
+    const majorityDir = upCount * 2 >= members.length ? 'UP' : 'DOWN';
+    const majorityShare = Math.max(upCount, members.length - upCount) / Math.max(1, members.length);
+
     const expectedPct = ((price / currentPrice) - 1) * 100;
     const inDeadzone = Math.abs(expectedPct) < TRADE_DEADZONE_PCT;
     out[key] = {
@@ -898,6 +945,13 @@ export function buildEnsembleForecast(
       minutes: k * 5,
       label: typeof item === 'object' && item.label ? item.label : `+${k * 5}m`,
       price,
+      p10,
+      p50: price,
+      p90,
+      sigmaK: ensSigmaK,
+      probUp,
+      majorityDir,
+      majorityShare,
       direction: price >= currentPrice ? 'UP' : 'DOWN',
       signal: inDeadzone ? 'HOLD' : price >= currentPrice ? 'UP' : 'DOWN',
       inDeadzone,

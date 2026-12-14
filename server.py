@@ -412,19 +412,24 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
         yf_upgrades = (qsum.get("upgradeDowngradeHistory") or {}).get("history") or []
 
         last_surprise = None
+        surprise_history = []
         if yf_ehist:
-            lq = yf_ehist[-1]
-            surp_fmt = (lq.get("surprisePercent") or {}).get("fmt")
-            eps_act = (lq.get("epsActual") or {}).get("fmt")
-            eps_est = (lq.get("epsEstimate") or {}).get("fmt")
-            q_end = (lq.get("quarter") or {}).get("fmt")
-            if surp_fmt or eps_act:
-                last_surprise = {
-                    "quarter": q_end,
-                    "epsActual": f"${eps_act}" if eps_act and not str(eps_act).startswith("$") else eps_act,
-                    "epsEstimate": f"${eps_est}" if eps_est and not str(eps_est).startswith("$") else eps_est,
-                    "surprisePct": surp_fmt,
-                }
+            for q in yf_ehist[-4:]:
+                s_raw = (q.get("surprisePercent") or {}).get("raw")
+                s_fmt = (q.get("surprisePercent") or {}).get("fmt")
+                e_act = (q.get("epsActual") or {}).get("fmt")
+                e_est = (q.get("epsEstimate") or {}).get("fmt")
+                q_end = (q.get("quarter") or {}).get("fmt")
+                if s_raw is not None or s_fmt or e_act:
+                    surprise_history.append({
+                        "quarter": q_end,
+                        "epsActual": f"${e_act}" if e_act and not str(e_act).startswith("$") else e_act,
+                        "epsEstimate": f"${e_est}" if e_est and not str(e_est).startswith("$") else e_est,
+                        "surprisePct": s_fmt,
+                        "surpriseRaw": float(s_raw) if s_raw is not None else None,
+                    })
+            if surprise_history:
+                last_surprise = surprise_history[-1]
 
         # Build unified Earnings info: merge Nasdaq Calendar (exact same-day timing) + Yahoo quoteSummary (universal coverage + revenue/EPS consensus)
         cal_entry = cal_earn_map.get(symbol)
@@ -460,6 +465,7 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
                 "fiscalQuarter": (cal_entry or {}).get("fiscalQuarter"),
                 "isEstimate": bool(yf_is_est) if (yf_is_est is not None and not cal_entry) else False,
                 "lastSurprise": last_surprise,
+                "surpriseHistory": surprise_history,
                 "source": "Yahoo + Nasdaq" if (cal_entry and yf_iso) else ("Nasdaq Calendar" if cal_entry else ("Yahoo Finance" if yf_iso else "Nasdaq Analyst")),
             }
 

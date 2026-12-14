@@ -441,3 +441,77 @@ export function hmmFilterStep(ret, priorProbs, P, means, stds) {
   const s = u0 + u1;
   return s > 0 ? [u0 / s, u1 / s] : [0.5, 0.5];
 }
+
+// ------------------------------------------------ Proper Scoring & Calibration
+// Inspired by Fundamental Research Labs "Catalyst Forecast Training" (2026):
+// Pinball loss (quantile calibration), Brier score (probabilistic direction),
+// Murphy Forecast Skill Score, and Factor-Neutral Information Ratio.
+
+export const Z_90 = 1.2815515655446004; // normPpf(0.90)
+
+/**
+ * Quantile (pinball) loss for quantile level tau in (0, 1).
+ * L_tau(y, qHat) = max(tau * (y - qHat), (tau - 1) * (y - qHat))
+ */
+export function pinballLoss(y, qHat, tau = 0.5) {
+  const diff = y - qHat;
+  return diff >= 0 ? tau * diff : (tau - 1) * diff;
+}
+
+/**
+ * Average Pinball Loss across P10, P50, P90 scalar quantile forecasts.
+ * Naive random-walk baseline has p10 = p50 = p90 = 0 (pct return),
+ * whose average pinball loss is ((0.1 + 0.5 + 0.9)/3)*y if y>=0 or ((0.9+0.5+0.1)/3)*|y| = 0.5*|y|.
+ */
+export function multiQuantilePinballLoss(actualPct, p10Pct, p50Pct, p90Pct) {
+  const l10 = pinballLoss(actualPct, p10Pct, 0.1);
+  const l50 = pinballLoss(actualPct, p50Pct, 0.5);
+  const l90 = pinballLoss(actualPct, p90Pct, 0.9);
+  return (l10 + l50 + l90) / 3;
+}
+
+/**
+ * Brier score for binary event (actualUp in {0, 1}) and probability probUp in [0, 1].
+ * Naive 50/50 baseline has Brier score = 0.25.
+ */
+export function brierScore(probUp, actualUp) {
+  const p = Math.max(0.01, Math.min(0.99, probUp));
+  const y = actualUp ? 1 : 0;
+  return (p - y) * (p - y);
+}
+
+/**
+ * Murphy Forecast Skill Score: 100% * (1 - modelError / baselineError).
+ * 0% = no-skill baseline, 100% = perfect oracle, negative = worse than baseline.
+ */
+export function forecastSkillScore(modelErr, baselineErr) {
+  if (!Number.isFinite(modelErr) || !Number.isFinite(baselineErr) || baselineErr <= 1e-9) {
+    return 0;
+  }
+  const raw = 100 * (1 - modelErr / baselineErr);
+  return Math.max(-100, Math.min(100, raw));
+}
+
+/**
+ * Calibrated directional probability P(UP) from predictive log-return mean & std,
+ * gently temperature-shrunk toward 0.5 to prevent overconfident Brier penalties.
+ */
+export function calibratedProbUp(logRetK, logStdK, temperature = 1.25) {
+  const safeStd = Math.max(logStdK || 0, 1e-5) * temperature;
+  const p = normCdf(logRetK / safeStd);
+  return Math.max(0.08, Math.min(0.92, p));
+}
+
+/**
+ * Information Ratio (IR) of idiosyncratic (factor-neutral) excess directional returns.
+ * Returns per-session annualized-style IR scaled by sqrt(n / 12) or raw mean/std.
+ */
+export function informationRatio(idioReturns) {
+  if (!idioReturns || idioReturns.length < 3) return { ir: 0, mean: 0, std: 0, n: idioReturns?.length || 0 };
+  const n = idioReturns.length;
+  const mean = idioReturns.reduce((a, b) => a + b, 0) / n;
+  const variance = idioReturns.reduce((a, r) => a + (r - mean) ** 2, 0) / Math.max(1, n - 1);
+  const std = Math.sqrt(Math.max(variance, 0));
+  const ir = std > 1e-9 ? (mean / std) * Math.sqrt(Math.min(n, 78)) : 0;
+  return { ir, mean, std, n };
+}
