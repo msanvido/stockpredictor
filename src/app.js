@@ -230,6 +230,24 @@ class StockPredictorApp {
   }
 
   bindUI() {
+    const tickerSelect = document.getElementById('tickerSelect');
+    if (tickerSelect) {
+      tickerSelect.addEventListener('change', (e) => {
+        const sym = e.target.value;
+        if (sym && sym !== this.activeTicker) {
+          this.stopTimer();
+          this.loadTicker(sym);
+        }
+      });
+    }
+
+    const removeTickerBtn = document.getElementById('removeTickerBtn');
+    if (removeTickerBtn) {
+      removeTickerBtn.addEventListener('click', () => {
+        this.removeTicker(this.activeTicker);
+      });
+    }
+
     document.getElementById('addTickerForm').addEventListener('submit', (e) => {
       e.preventDefault();
       const input = document.getElementById('tickerInput');
@@ -482,45 +500,24 @@ class StockPredictorApp {
   }
 
   renderTickerPills() {
-    const container = document.getElementById('tickerPills');
-    container.innerHTML = '';
-    const canRemove = this.tickers.length > 1;
+    const select = document.getElementById('tickerSelect');
+    const remBtn = document.getElementById('removeTickerBtn');
+    if (!select) return;
+    select.innerHTML = '';
     for (const sym of this.tickers) {
-      const isActive = sym === this.activeTicker;
-      const wrap = document.createElement('div');
-      wrap.className = `pill ${isActive ? 'active' : ''}`;
+      const opt = document.createElement('option');
+      opt.value = sym;
+      opt.textContent = sym;
+      opt.selected = sym === this.activeTicker;
+      select.appendChild(opt);
+    }
+    select.value = this.activeTicker;
 
-      const selectBtn = document.createElement('button');
-      selectBtn.type = 'button';
-      selectBtn.role = 'tab';
-      selectBtn.className = 'pill-select';
-      selectBtn.dataset.ticker = sym;
-      selectBtn.setAttribute('aria-selected', String(isActive));
-      selectBtn.textContent = sym;
-      selectBtn.addEventListener('click', () => {
-        if (sym !== this.activeTicker) {
-          this.stopTimer();
-          this.loadTicker(sym);
-        }
-      });
-      wrap.appendChild(selectBtn);
-
-      if (canRemove) {
-        const remBtn = document.createElement('button');
-        remBtn.type = 'button';
-        remBtn.className = 'pill-remove';
-        remBtn.dataset.removeTicker = sym;
-        remBtn.setAttribute('aria-label', `Remove ${sym}`);
-        remBtn.title = `Remove ${sym}`;
-        remBtn.textContent = '×';
-        remBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          this.removeTicker(sym);
-        });
-        wrap.appendChild(remBtn);
-      }
-
-      container.appendChild(wrap);
+    if (remBtn) {
+      const canRemove = this.tickers.length > 1;
+      remBtn.disabled = !canRemove;
+      remBtn.title = canRemove ? `Remove ${this.activeTicker} from list` : 'Keep at least 1 stock';
+      remBtn.setAttribute('aria-label', `Remove ${this.activeTicker}`);
     }
   }
 

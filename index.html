@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=20261214b" />
+  <link rel="stylesheet" href="styles.css?v=20261214c" />
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
@@ -38,7 +38,10 @@
       </div>
 
       <div class="controls">
-        <div id="tickerPills" class="ticker-pills" role="tablist" aria-label="Tracked tickers"></div>
+        <div class="ticker-picker" aria-label="Tracked stock picker">
+          <select id="tickerSelect" aria-label="Select stock"></select>
+          <button type="button" id="removeTickerBtn" class="ticker-remove-btn" title="Remove current stock" aria-label="Remove current stock">×</button>
+        </div>
         <form id="addTickerForm" class="add-ticker" aria-label="Add custom ticker">
           <input id="tickerInput" type="text" placeholder="Add symbol…" maxlength="10" autocomplete="off" spellcheck="false" aria-label="Ticker symbol" />
           <button type="submit" aria-label="Add ticker" title="Add ticker">
@@ -529,6 +532,6 @@
     </section>
   </div>
 
-  <script type="module" src="src/app.js?v=20261214b"></script>
+  <script type="module" src="src/app.js?v=20261214c"></script>
 </body>
 </html>
