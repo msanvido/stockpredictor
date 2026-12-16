@@ -300,6 +300,10 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/favicon.ico":
+            self.path = "/favicon.svg"
+            super().do_GET()
+            return
         if parsed.path == "/api/chart":
             self.handle_chart_proxy(parsed.query)
             return
