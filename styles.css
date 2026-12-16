@@ -2535,6 +2535,192 @@
     max-block-size: 260px;
     overflow: auto;
   }
+
+  /* Contextual (i) Help Buttons & Native Top-Layer Popover */
+  .info-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 16px;
+    block-size: 16px;
+    margin-inline-start: 5px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(56, 189, 248, 0.08);
+    color: #93c5fd;
+    font-family: var(--font-mono);
+    font-size: 0.64rem;
+    font-weight: 700;
+    line-height: 1;
+    vertical-align: middle;
+    cursor: pointer;
+    flex-shrink: 0;
+    text-transform: none;
+    letter-spacing: 0;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms ease;
+  }
+
+  .info-btn:hover,
+  .info-btn:focus-visible {
+    background: rgba(56, 189, 248, 0.24);
+    border-color: #38bdf8;
+    color: #f0f9ff;
+    outline: none;
+  }
+
+  .info-btn:focus-visible {
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.4);
+  }
+
+  .info-btn[aria-expanded="true"] {
+    background: #38bdf8;
+    border-color: #38bdf8;
+    color: #0b1220;
+  }
+
+  .help-popover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    padding: 14px 16px;
+    inline-size: min(370px, calc(100vw - 24px));
+    max-block-size: min(72dvh, 460px);
+    overflow-y: auto;
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    border-radius: var(--radius-md);
+    background: linear-gradient(180deg, #131f38, #0b1324);
+    color: var(--text-primary);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(56, 189, 248, 0.12);
+    opacity: 0;
+    transition-property: opacity, transform, display, overlay;
+    transition-duration: 180ms;
+    transition-timing-function: ease-out;
+    transition-behavior: allow-discrete;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .help-popover {
+      transform: translateY(-4px) scale(0.97);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .help-popover {
+      transition-duration: 80ms;
+    }
+  }
+
+  .help-popover:is(:popover-open, .\:popover-open) {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    opacity: 1;
+  }
+
+  @starting-style {
+    .help-popover:is(:popover-open, .\:popover-open) {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .help-popover:is(:popover-open, .\:popover-open) {
+      transform: translateY(0) scale(1);
+    }
+
+    @starting-style {
+      .help-popover:is(:popover-open, .\:popover-open) {
+        transform: translateY(-4px) scale(0.97);
+      }
+    }
+  }
+
+  @supports not selector(:popover-open) {
+    .help-popover:not(.\:popover-open) {
+      display: none;
+    }
+  }
+
+  .help-pop-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding-block-end: 8px;
+    border-block-end: 1px solid var(--border-subtle);
+  }
+
+  .help-pop-title-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .help-pop-title-wrap h4 {
+    margin: 0;
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: 1.25;
+  }
+
+  .help-pop-close {
+    background: rgba(148, 163, 184, 0.10);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    inline-size: 24px;
+    block-size: 24px;
+    line-height: 1;
+    font-size: 1rem;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .help-pop-close:hover {
+    background: rgba(148, 163, 184, 0.22);
+    color: var(--text-primary);
+  }
+
+  .help-pop-body {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .help-pop-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .help-pop-label {
+    font-size: 0.66rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #38bdf8;
+  }
+
+  .help-pop-sec p {
+    margin: 0;
+    font-size: 0.77rem;
+    line-height: 1.48;
+    color: var(--text-secondary);
+  }
+
+  .help-pop-tip {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.2);
+  }
+
+  .help-pop-tip p {
+    color: #dbeafe;
+  }
 }
 
 @layer utilities {

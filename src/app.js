@@ -1,4 +1,4 @@
-import { BOCPDModel } from './bocpd.js?v=20261215b';
+import { BOCPDModel } from './bocpd.js?v=20261216a';
 import {
   EMATrendModel,
   AR1MeanReversionModel,
@@ -12,7 +12,7 @@ import {
   evaluateDirectionalOutcome,
   enrichModelQuantiles,
   buildEnsembleForecast,
-} from './models.js?v=20261215b';
+} from './models.js?v=20261216a';
 import {
   sharpeRatio,
   sharpeTStat,
@@ -27,16 +27,16 @@ import {
   brierScore,
   forecastSkillScore,
   informationRatio,
-} from './quantmath.js?v=20261215b';
-import { fetchIntradayBars, fetchOneMinuteBars } from './data.js?v=20261215b';
-import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261215b';
-import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261215b';
+} from './quantmath.js?v=20261216a';
+import { fetchIntradayBars, fetchOneMinuteBars } from './data.js?v=20261216a';
+import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261216a';
+import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261216a';
 import {
   TimeOfDayProfile,
   extractMicrostructure1m,
   AdaptiveConformalCalibrator,
-} from './calibration.js?v=20261215b';
-import { fetchOptionsAnalytics } from './options.js?v=20261215b';
+} from './calibration.js?v=20261216a';
+import { fetchOptionsAnalytics } from './options.js?v=20261216a';
 import {
   WS_PROVIDERS,
   loadWsConfig,
@@ -44,14 +44,14 @@ import {
   clearWsKeys,
   isWsConfigured,
   LiveOrderBookClient,
-} from './orderbook.js?v=20261215b';
+} from './orderbook.js?v=20261216a';
 import {
   loadTickerPersistedState,
   saveTickerPersistedState,
   saveScoredCalls,
   loadScoredHistory,
   clearPersistedHistory,
-} from './storage.js?v=20261215b';
+} from './storage.js?v=20261216a';
 import {
   LLM_PROVIDERS,
   loadLlmConfig,
@@ -60,8 +60,9 @@ import {
   isLlmConfigured,
   buildForecastPrompt,
   requestLlmForecast,
-} from './llm.js?v=20261215b';
-import { StockForecastChart } from './chart.js?v=20261215b';
+} from './llm.js?v=20261216a';
+import { HELP_TOPICS, buildHorizonHelp } from './help.js?v=20261216a';
+import { StockForecastChart } from './chart.js?v=20261216a';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -212,8 +213,10 @@ class StockPredictorApp {
     this.lastWindowWinner = null;
 
     this.chart = new StockForecastChart(document.getElementById('forecastChart'));
+    this.activeHelpTrigger = null;
     this.bindUI();
     this.bindEdgeAndWsUI();
+    this.bindHelpPopovers();
     this.renderTickerPills();
     this.updateLlmConfigUI();
     this.updateOfiCardUI();
@@ -1699,7 +1702,7 @@ class StockPredictorApp {
       card.title = `Click to inspect ${h.label} historical errors on chart`;
       card.innerHTML = `
         <div class="hc-top">
-          <span class="hc-time">${h.cardLabel}</span>
+          <span class="hc-time">${h.cardLabel} <button type="button" class="info-btn" data-help="horizon_${h.key}" aria-label="Explain ${h.label} forecast">i</button></span>
           <span class="badge ${dirClass}">${arrow} ${ens.expectedPct >= 0 ? '+' : ''}${ens.expectedPct.toFixed(2)}%</span>
         </div>
         <div class="hc-price">$${ens.price.toFixed(2)}</div>
@@ -1722,8 +1725,12 @@ class StockPredictorApp {
           <span>ES -${es95Pct.toFixed(2)}%</span>
         </div>
       `;
-      card.addEventListener('click', () => this.selectErrorHorizon(h.key));
+      card.addEventListener('click', (ev) => {
+        if (ev.target.closest('.info-btn')) return;
+        this.selectErrorHorizon(h.key);
+      });
       card.addEventListener('keydown', (ev) => {
+        if (ev.target.closest('.info-btn')) return;
         if (ev.key === 'Enter' || ev.key === ' ') {
           ev.preventDefault();
           this.selectErrorHorizon(h.key);
@@ -2375,8 +2382,20 @@ class StockPredictorApp {
         ? '<span class="badge winner-tag" title="Best model in the current past window">★ WIN</span>'
         : '';
 
+      const modelHelpMap = {
+        Ensemble: 'model_ensemble',
+        BOCPD: 'model_bocpd',
+        OrderFlow: 'model_orderflow',
+        'OU-GARCH': 'model_ougarch',
+        RegimeHMM: 'model_hmm',
+        MarketBeta: 'model_marketbeta',
+        'EMA+Vol': 'model_ema',
+        'AR(1)': 'model_ar1',
+      };
+      const mHelpKey = modelHelpMap[s.model] || 'model_ensemble';
+
       let cells = `
-        <td><span class="model-cell"><i class="dot ${dotCls}"></i>${s.model}${winTag}</span></td>
+        <td><span class="model-cell"><i class="dot ${dotCls}"></i>${s.model}${winTag}<button type="button" class="info-btn" data-help="${mHelpKey}" aria-label="Explain ${escapeHtml(s.model)} model">i</button></span></td>
         <td>${weightHtml}</td>
       `;
 
@@ -3794,6 +3813,123 @@ class StockPredictorApp {
 
     // 5. L1 Order Book card
     this.updateOfiCardUI();
+  }
+
+  // =========================================================================
+  // CONTEXTUAL (i) HELP POPOVER (NATIVE TOP-LAYER POPOVER API)
+  // =========================================================================
+
+  bindHelpPopovers() {
+    // Feature-detect native Popover API; load polyfill only for older browsers
+    if (typeof HTMLElement !== 'undefined' && !Object.hasOwn(HTMLElement.prototype, 'popover')) {
+      import('https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js').catch(() => {});
+    }
+
+    const pop = document.getElementById('helpPopover');
+    const tagEl = document.getElementById('helpPopoverTag');
+    const titleEl = document.getElementById('helpPopoverTitle');
+    const whatEl = document.getElementById('helpPopoverWhat');
+    const howEl = document.getElementById('helpPopoverHow');
+    const readEl = document.getElementById('helpPopoverRead');
+    const closeBtn = document.getElementById('helpPopoverCloseBtn');
+    if (!pop) return;
+
+    const clearExpanded = () => {
+      if (this.activeHelpTrigger) {
+        this.activeHelpTrigger.setAttribute('aria-expanded', 'false');
+        this.activeHelpTrigger = null;
+      }
+    };
+
+    const positionPopover = (trigger) => {
+      const rect = trigger.getBoundingClientRect();
+      const pad = 12;
+      const popW = Math.min(370, window.innerWidth - pad * 2);
+      const popH = Math.min(pop.offsetHeight || 260, window.innerHeight * 0.72);
+
+      let left = rect.left + rect.width / 2 - popW / 2;
+      left = Math.max(pad, Math.min(window.innerWidth - popW - pad, left));
+
+      const spaceBelow = window.innerHeight - rect.bottom - pad;
+      const spaceAbove = rect.top - pad;
+      let top;
+      if (spaceBelow >= popH + 8 || spaceBelow >= spaceAbove) {
+        top = Math.min(window.innerHeight - popH - pad, rect.bottom + 8);
+      } else {
+        top = Math.max(pad, rect.top - popH - 8);
+      }
+
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    };
+
+    const closePop = () => {
+      if (typeof pop.hidePopover === 'function') {
+        try {
+          if (pop.matches(':popover-open')) pop.hidePopover();
+        } catch {}
+      } else {
+        pop.classList.remove(':popover-open');
+      }
+      clearExpanded();
+    };
+
+    closeBtn?.addEventListener('click', closePop);
+
+    pop.addEventListener('toggle', (ev) => {
+      if (ev.newState === 'closed') {
+        clearExpanded();
+      }
+    });
+
+    // Reposition cleanly on scroll/resize while open
+    const syncPos = () => {
+      if (this.activeHelpTrigger && pop.matches(':popover-open')) {
+        positionPopover(this.activeHelpTrigger);
+      }
+    };
+    window.addEventListener('scroll', syncPos, { passive: true });
+    window.addEventListener('resize', syncPos, { passive: true });
+
+    document.addEventListener('click', (ev) => {
+      const btn = ev.target?.closest?.('.info-btn[data-help]');
+      if (!btn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      const isOpen = typeof pop.matches === 'function' && pop.matches(':popover-open');
+      if (isOpen && this.activeHelpTrigger === btn) {
+        closePop();
+        return;
+      }
+
+      const key = btn.getAttribute('data-help') || '';
+      let info = HELP_TOPICS[key];
+      if (!info && key.startsWith('horizon_')) {
+        const hKey = key.slice('horizon_'.length);
+        const weights = this.weighter?.getWeightsForHorizon?.(hKey, this.volumeAdaptive, this.crossAsset.ready) || {};
+        const ens = this.lastQuantForecasts?.Ensemble?.[hKey] || null;
+        info = buildHorizonHelp(hKey, { weights, ens });
+      }
+      if (!info) return;
+
+      if (tagEl) tagEl.textContent = info.tag || 'Guide';
+      if (titleEl) titleEl.textContent = info.title || 'Prediction Help';
+      if (whatEl) whatEl.textContent = info.what || '';
+      if (howEl) howEl.textContent = info.how || '';
+      if (readEl) readEl.textContent = info.read || '';
+
+      clearExpanded();
+      this.activeHelpTrigger = btn;
+      btn.setAttribute('aria-expanded', 'true');
+
+      if (typeof pop.showPopover === 'function') {
+        if (!pop.matches(':popover-open')) pop.showPopover();
+      } else {
+        pop.classList.add(':popover-open');
+      }
+      positionPopover(btn);
+    });
   }
 }
 

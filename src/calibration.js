@@ -10,7 +10,7 @@
  *     for probUp (Brier Skill optimization), with full export/import for IndexedDB.
  */
 
-import { Z_90 } from './quantmath.js?v=20261215b';
+import { Z_90 } from './quantmath.js?v=20261216a';
 
 const etFmt = typeof Intl !== 'undefined'
   ? new Intl.DateTimeFormat('en-US', {

@@ -19,7 +19,7 @@ import {
   hmmFilterStep,
   Z_90,
   calibratedProbUp,
-} from './quantmath.js?v=20261215b';
+} from './quantmath.js?v=20261216a';
 
 export const TRADE_DEADZONE_PCT = 0.05; // 5 bps (0.05%) round-trip spread/slippage deadzone
 

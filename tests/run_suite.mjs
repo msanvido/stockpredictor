@@ -41,6 +41,7 @@ import {
 } from '../src/calibration.js';
 import { analyzeOptionsChain } from '../src/options.js';
 import { LiveOrderBookClient } from '../src/orderbook.js';
+import { HELP_TOPICS, buildHorizonHelp } from '../src/help.js';
 
 const URL = process.argv[2] || 'http://localhost:8080/';
 let passed = 0;
@@ -361,6 +362,20 @@ async function runUnitTests() {
       richPrompt.includes('OVERCONFIDENT') &&
       richPrompt.includes('BULL vs. BEAR DEBATE'),
     'Enriched LLM prompt embeds Options GEX, Self-Calibration feedback & Bull-vs-Bear Debate'
+  );
+
+  // 13. Contextual (i) Help coverage: every data-help key in index.html maps to HELP_TOPICS + horizon helper
+  const htmlSrc = fs.readFileSync(new globalThis.URL('../index.html', import.meta.url), 'utf8');
+  const helpKeys = [...new Set([...htmlSrc.matchAll(/data-help="([^"]+)"/g)].map((m) => m[1]))];
+  const missingHelp = helpKeys.filter((k) => !HELP_TOPICS[k]);
+  const hHelp = buildHorizonHelp('15m', { weights: { BOCPD: 0.3, OrderFlow: 0.25 }, ens: ens['15m'] });
+  assert(
+    helpKeys.length >= 18 &&
+      missingHelp.length === 0 &&
+      hHelp.title.includes('+15 Minute') &&
+      hHelp.how.includes('BOCPD'),
+    'Every data-help topic in index.html & all 5 horizon explanations are defined',
+    `${helpKeys.length} static topics + 8 models + 5 horizons`
   );
 }
 
@@ -823,6 +838,40 @@ async function runBrowserTests() {
         wsSetupRes.savedKey === 'pk-test-key' &&
         wsSetupRes.clearedProv === 'none',
       'BYOK L1 Order Book setup saves/clears keys strictly in browser localStorage'
+    );
+
+    // Contextual (i) Help Popover opens on Horizon Cards & Model Scorecard rows and closes cleanly
+    const helpPopRes = await ev(`(() => {
+      const totalInfoBtns = document.querySelectorAll('.info-btn[data-help]').length;
+      const horizonBtn = document.querySelector('#horizonCards .info-btn[data-help="horizon_1m"]');
+      const beforeHorizon = document.querySelector('#errorHorizonPills .hp-btn.active')?.dataset?.horizon;
+      horizonBtn?.click();
+      const pop = document.getElementById('helpPopover');
+      const open1 = pop?.matches(':popover-open');
+      const title1 = document.getElementById('helpPopoverTitle')?.textContent;
+      const how1 = document.getElementById('helpPopoverHow')?.textContent;
+      const afterHorizon = document.querySelector('#errorHorizonPills .hp-btn.active')?.dataset?.horizon;
+
+      const modelBtn = document.querySelector('#scorecardBody .info-btn[data-help="model_bocpd"]');
+      modelBtn?.click();
+      const open2 = pop?.matches(':popover-open');
+      const title2 = document.getElementById('helpPopoverTitle')?.textContent;
+
+      document.getElementById('helpPopoverCloseBtn')?.click();
+      const closedAfter = !pop?.matches(':popover-open');
+      return { totalInfoBtns, open1, title1, how1, unchangedHorizon: beforeHorizon === afterHorizon, open2, title2, closedAfter };
+    })()`);
+    assert(
+      helpPopRes.totalInfoBtns >= 30 &&
+        helpPopRes.open1 &&
+        helpPopRes.title1?.includes('+1 Minute') &&
+        helpPopRes.how1?.includes('1-minute') &&
+        helpPopRes.unchangedHorizon &&
+        helpPopRes.open2 &&
+        helpPopRes.title2?.includes('BOCPD') &&
+        helpPopRes.closedAfter,
+      'Contextual (i) help popover opens on horizon cards & scorecard models without side effects and closes cleanly',
+      `${helpPopRes.totalInfoBtns} info icons`
     );
 
     // Clear Saved Key removes key from localStorage cleanly
