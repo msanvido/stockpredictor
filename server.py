@@ -25,9 +25,94 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 SYMBOL_RE = re.compile(r"^[A-Za-z0-9.\-^=]{1,15}$")
 
 _CACHE_LOCK = threading.Lock()
+_YF_SEMAPHORE = threading.Semaphore(1)
+_LAST_YF_REQ_TS = {"ts": 0.0}
+_YF_COOLDOWN_UNTIL = {"ts": 0.0}
+_CHART_CACHE = {}  # (sym, rng, interval, prepost) -> { ts, body }
 _EARNINGS_CAL_CACHE = {"ts": 0.0, "by_sym": {}}
 _SPLITS_CAL_CACHE = {"ts": 0.0, "by_sym": {}}
+_OPTIONS_CACHE = {}  # sym -> { ts, payload }
 _YF_SESSION = {"ts": 0.0, "crumb": None, "opener": None}
+
+
+def _pace_yf_request():
+    """Polite 150ms spacing between fresh outbound Yahoo requests to avoid 429 bursts."""
+    with _CACHE_LOCK:
+        now = time.time()
+        wait = 0.15 - (now - _LAST_YF_REQ_TS["ts"])
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_YF_REQ_TS["ts"] = time.time()
+
+
+def _fetch_nasdaq_chart_fallback(symbol: str, interval: str = "5m"):
+    """Fallback live intraday bars from Nasdaq public chart API when Yahoo is 429-throttled."""
+    if symbol.startswith("^"):
+        return None
+    encoded_sym = urllib.parse.quote(symbol, safe="")
+    for asset_cls in ("stocks", "etf"):
+        try:
+            ndq = _fetch_json(
+                f"https://api.nasdaq.com/api/quote/{encoded_sym}/chart?assetclass={asset_cls}",
+                timeout=6.0,
+            )
+            data = (ndq or {}).get("data") or {}
+            pts = data.get("chart") or []
+            if len(pts) < 15:
+                continue
+            step_ms = 60_000 if interval == "1m" else 300_000
+            buckets = {}
+            for pt in pts:
+                x = pt.get("x")
+                y = pt.get("y")
+                if not x or y is None:
+                    continue
+                px = float(y)
+                b_ts = (int(x) // step_ms) * step_ms
+                if b_ts not in buckets:
+                    buckets[b_ts] = {"o": px, "h": px, "l": px, "c": px, "v": 1000}
+                else:
+                    b = buckets[b_ts]
+                    b["h"] = max(b["h"], px)
+                    b["l"] = min(b["l"], px)
+                    b["c"] = px
+                    b["v"] += 1000
+            keys = sorted(buckets.keys())
+            if len(keys) < 15:
+                continue
+            prev_close_str = str(data.get("previousClose") or "").replace("$", "").replace(",", "").strip()
+            last_sale_str = str(data.get("lastSalePrice") or "").replace("$", "").replace(",", "").strip()
+            prev_close = float(prev_close_str) if prev_close_str else buckets[keys[0]]["c"]
+            last_sale = float(last_sale_str) if last_sale_str else buckets[keys[-1]]["c"]
+            yahoo_shape = {
+                "chart": {
+                    "result": [{
+                        "meta": {
+                            "currency": "USD",
+                            "symbol": symbol,
+                            "regularMarketPrice": last_sale,
+                            "regularMarketTime": keys[-1] // 1000,
+                            "previousClose": prev_close,
+                            "chartPreviousClose": prev_close,
+                        },
+                        "timestamp": [k // 1000 for k in keys],
+                        "indicators": {
+                            "quote": [{
+                                "open": [buckets[k]["o"] for k in keys],
+                                "high": [buckets[k]["h"] for k in keys],
+                                "low": [buckets[k]["l"] for k in keys],
+                                "close": [buckets[k]["c"] for k in keys],
+                                "volume": [buckets[k]["v"] for k in keys],
+                            }]
+                        },
+                    }],
+                    "error": None,
+                }
+            }
+            return json.dumps(yahoo_shape).encode("utf-8")
+        except Exception:
+            continue
+    return None
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
@@ -221,6 +306,9 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/events":
             self.handle_events_proxy(parsed.query)
             return
+        if parsed.path == "/api/options":
+            self.handle_options_proxy(parsed.query)
+            return
         super().do_GET()
 
     def handle_chart_proxy(self, query_string: str):
@@ -240,32 +328,85 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
             interval = "5m"
         include_pre_post = "true" if include_pre_post.lower() == "true" else "false"
 
+        cache_key = (symbol, rng, interval, include_pre_post)
+        ttl = 180 if (symbol.startswith("^") or symbol in {"QQQ", "SPY", "XLY", "XLC", "SMH", "IGV", "XLK", "XLF", "XLV", "XLE"}) else 50
+        now = time.time()
+        with _CACHE_LOCK:
+            cached = _CHART_CACHE.get(cache_key)
+            if cached and (now - cached["ts"] < ttl):
+                body = cached["body"]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
         encoded_sym = urllib.parse.quote(symbol, safe="")
-        urls = [
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}?range={rng}&interval={interval}&includePrePost={include_pre_post}",
-            f"https://query2.finance.yahoo.com/v8/finance/chart/{encoded_sym}?range={rng}&interval={interval}&includePrePost={include_pre_post}",
-        ]
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}?range={rng}&interval={interval}&includePrePost={include_pre_post}"
 
         last_err = None
-        for url in urls:
-            try:
-                req = urllib.request.Request(
-                    url,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-                        "Accept": "application/json",
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=8) as resp:
-                    body = resp.read()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                last_err = str(exc)
+        hit_429 = False
+        if time.time() >= _YF_COOLDOWN_UNTIL["ts"]:
+            with _YF_SEMAPHORE:
+                if time.time() >= _YF_COOLDOWN_UNTIL["ts"]:
+                    try:
+                        _pace_yf_request()
+                        req = urllib.request.Request(
+                            url,
+                            headers={
+                                "User-Agent": BROWSER_HEADERS["User-Agent"],
+                                "Accept": "application/json",
+                            },
+                        )
+                        with urllib.request.urlopen(req, timeout=8) as resp:
+                            body = resp.read()
+                            with _CACHE_LOCK:
+                                _CHART_CACHE[cache_key] = {"ts": time.time(), "body": body}
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json; charset=utf-8")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                    except urllib.error.HTTPError as exc:
+                        last_err = str(exc)
+                        if exc.code == 429:
+                            hit_429 = True
+                            _YF_COOLDOWN_UNTIL["ts"] = time.time() + 12.0
+                    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                        last_err = str(exc)
+                else:
+                    hit_429 = True
+                    last_err = "Yahoo temporary rate-limit cooldown"
+        else:
+            hit_429 = True
+            last_err = "Yahoo temporary rate-limit cooldown"
+
+        # Stale-while-rate-limited fallback (up to 30 min)
+        with _CACHE_LOCK:
+            stale = _CHART_CACHE.get(cache_key)
+            if stale and (time.time() - stale["ts"] < 1800):
+                body = stale["body"]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+        # Live Nasdaq Intraday Chart backup if Yahoo is rate-limited
+        if hit_429:
+            ndq_body = _fetch_nasdaq_chart_fallback(symbol, interval)
+            if ndq_body:
+                with _CACHE_LOCK:
+                    _CHART_CACHE[cache_key] = {"ts": time.time(), "body": ndq_body}
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(ndq_body)))
+                self.end_headers()
+                self.wfile.write(ndq_body)
+                return
 
         self._send_json(502, {"error": f"Failed to fetch Yahoo Finance data: {last_err}"})
 
@@ -387,13 +528,39 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
             except Exception:
                 return {}
 
-        with ThreadPoolExecutor(max_workers=7) as pool:
+        def fetch_nasdaq_surprises():
+            out = []
+            try:
+                sdata = _fetch_json(f"https://api.nasdaq.com/api/company/{encoded_sym}/earnings-surprise", timeout=5.0)
+                rows = ((sdata.get("data") or {}).get("earningsSurpriseTable") or {}).get("rows") or []
+                for r in reversed(rows[:4]):
+                    pct_str = str(r.get("percentageSurprise") or "").replace("%", "").strip()
+                    try:
+                        s_raw = float(pct_str) / 100.0
+                    except Exception:
+                        s_raw = None
+                    e_act = r.get("eps")
+                    e_est = r.get("consensusForecast")
+                    if e_act is not None or s_raw is not None:
+                        out.append({
+                            "quarter": r.get("fiscalQtrEnd") or r.get("dateReported"),
+                            "epsActual": f"${e_act}" if e_act is not None and not str(e_act).startswith("$") else str(e_act or ""),
+                            "epsEstimate": f"${e_est}" if e_est is not None and not str(e_est).startswith("$") else str(e_est or ""),
+                            "surprisePct": f"{pct_str}%" if pct_str else None,
+                            "surpriseRaw": s_raw,
+                        })
+            except Exception:
+                pass
+            return out
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
             f_news = pool.submit(fetch_news)
             f_corp = pool.submit(fetch_yahoo_corp_actions)
             f_qsum = pool.submit(_fetch_yf_quote_summary, encoded_sym)
             f_cal_earn = pool.submit(_get_upcoming_earnings_calendar)
             f_ana_earn = pool.submit(fetch_analyst_earnings)
             f_nsum = pool.submit(fetch_nasdaq_summary)
+            f_nsurp = pool.submit(fetch_nasdaq_surprises)
             f_splits = pool.submit(_get_upcoming_splits_calendar)
 
             company_name, news_items = f_news.result()
@@ -402,6 +569,7 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
             cal_earn_map = f_cal_earn.result()
             ana_earn = f_ana_earn.result()
             nsum = f_nsum.result()
+            ndq_surprises = f_nsurp.result()
             upcoming_splits = f_splits.result().get(symbol) or []
 
         # Extract OpenBB/Yahoo quoteSummary earnings, surprises, dividends & analyst actions
@@ -430,6 +598,9 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
                     })
             if surprise_history:
                 last_surprise = surprise_history[-1]
+        elif ndq_surprises:
+            surprise_history = ndq_surprises[-4:]
+            last_surprise = surprise_history[-1]
 
         # Build unified Earnings info: merge Nasdaq Calendar (exact same-day timing) + Yahoo quoteSummary (universal coverage + revenue/EPS consensus)
         cal_entry = cal_earn_map.get(symbol)
@@ -441,12 +612,13 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
         yf_is_est = yf_earn.get("isEarningsDateEstimate")
 
         earnings_info = None
-        if cal_entry or yf_iso or ana_earn:
+        if cal_entry or yf_iso or ana_earn or surprise_history:
             iso_date = (cal_entry or {}).get("isoDate") or yf_iso
             nice_date = (
                 (cal_entry or {}).get("date")
                 or (_iso_to_nice_date(yf_iso) if yf_iso else None)
                 or (ana_earn or {}).get("date")
+                or (f"Post-Earnings ({last_surprise.get('quarter')})" if last_surprise else None)
             )
             timing = (cal_entry or {}).get("timing") or _infer_timing_from_epoch(yf_raw_ts)
             eps_fc = None
@@ -466,7 +638,7 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
                 "isEstimate": bool(yf_is_est) if (yf_is_est is not None and not cal_entry) else False,
                 "lastSurprise": last_surprise,
                 "surpriseHistory": surprise_history,
-                "source": "Yahoo + Nasdaq" if (cal_entry and yf_iso) else ("Nasdaq Calendar" if cal_entry else ("Yahoo Finance" if yf_iso else "Nasdaq Analyst")),
+                "source": "Yahoo + Nasdaq" if (cal_entry and yf_iso) else ("Nasdaq Calendar" if cal_entry else ("Yahoo Finance" if yf_iso else "Nasdaq Earnings")),
             }
 
         earnings_date_str = earnings_info.get("date") if earnings_info else None
@@ -595,6 +767,169 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
             "corporateActions": corp_actions[:20],
             "news": news_items,
         })
+
+    def handle_options_proxy(self, query_string: str):
+        params = urllib.parse.parse_qs(query_string)
+        symbol = (params.get("symbol", [""])[0] or "").strip().upper()
+        if not symbol or not SYMBOL_RE.match(symbol):
+            self._send_json(400, {"error": "Invalid or missing ticker symbol"})
+            return
+
+        now = time.time()
+        with _CACHE_LOCK:
+            cached = _OPTIONS_CACHE.get(symbol)
+            if cached and (now - cached["ts"] < 300):
+                self._send_json(200, cached["payload"])
+                return
+
+        def _parse_num(v):
+            if v is None:
+                return 0.0
+            s = str(v).replace(",", "").replace("$", "").strip()
+            if not s or s == "--":
+                return 0.0
+            try:
+                return float(s)
+            except Exception:
+                return 0.0
+
+        # 1. Primary: Nasdaq public option-chain API (fast, reliable, avoids Yahoo crumb 429s)
+        encoded_sym = urllib.parse.quote(symbol, safe="")
+        for asset_cls in ("stocks", "etf"):
+            try:
+                ndq = _fetch_json(
+                    f"https://api.nasdaq.com/api/quote/{encoded_sym}/option-chain?assetclass={asset_cls}&limit=80&money=at",
+                    timeout=6.0,
+                )
+                data = (ndq or {}).get("data") or {}
+                rows = (data.get("table") or {}).get("rows") or []
+                if not rows:
+                    continue
+
+                spot = None
+                lt = str(data.get("lastTrade") or "")
+                m_spot = re.search(r"\$([0-9,]+\.?\d*)", lt)
+                if m_spot:
+                    spot = _parse_num(m_spot.group(1))
+
+                exp_ts = None
+                calls = []
+                puts = []
+                started_exp = False
+                for r in rows:
+                    grp = (r.get("expirygroup") or "").strip()
+                    if grp:
+                        if started_exp and calls:
+                            break  # keep nearest expiration group only
+                        started_exp = True
+                        try:
+                            dt = datetime.datetime.strptime(grp, "%B %d, %Y").replace(
+                                hour=21, tzinfo=datetime.timezone.utc
+                            )
+                            exp_ts = int(dt.timestamp())
+                        except Exception:
+                            exp_ts = int(now + 4 * 86400)
+                        continue
+                    strike = _parse_num(r.get("strike"))
+                    if strike <= 0:
+                        continue
+                    calls.append({
+                        "strike": strike,
+                        "last": _parse_num(r.get("c_Last")),
+                        "bid": _parse_num(r.get("c_Bid")),
+                        "ask": _parse_num(r.get("c_Ask")),
+                        "vol": int(_parse_num(r.get("c_Volume"))),
+                        "oi": int(_parse_num(r.get("c_Openinterest"))),
+                        "iv": 0,
+                    })
+                    puts.append({
+                        "strike": strike,
+                        "last": _parse_num(r.get("p_Last")),
+                        "bid": _parse_num(r.get("p_Bid")),
+                        "ask": _parse_num(r.get("p_Ask")),
+                        "vol": int(_parse_num(r.get("p_Volume"))),
+                        "oi": int(_parse_num(r.get("p_Openinterest"))),
+                        "iv": 0,
+                    })
+
+                if calls and puts:
+                    payload = {
+                        "symbol": symbol,
+                        "available": True,
+                        "source": "Nasdaq Options",
+                        "spot": spot,
+                        "expirationDate": exp_ts or int(now + 4 * 86400),
+                        "calls": calls,
+                        "puts": puts,
+                        "fetchedAt": int(now * 1000),
+                    }
+                    with _CACHE_LOCK:
+                        _OPTIONS_CACHE[symbol] = {"ts": now, "payload": payload}
+                    self._send_json(200, payload)
+                    return
+            except Exception:
+                continue
+
+        # 2. Fallback: Yahoo v7 options chain via cookie+crumb
+        raw = None
+        with _YF_SEMAPHORE:
+            for attempt in range(2):
+                try:
+                    _pace_yf_request()
+                    opener, crumb = _get_yf_opener_and_crumb(force_refresh=(attempt == 1))
+                    url = (
+                        f"https://query2.finance.yahoo.com/v7/finance/options/{encoded_sym}"
+                        f"?crumb={urllib.parse.quote(crumb, safe='')}"
+                    )
+                    with opener.open(url, timeout=7.0) as resp:
+                        raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    break
+                except Exception:
+                    if attempt == 1:
+                        raw = None
+
+        chain_res = ((raw or {}).get("optionChain") or {}).get("result") or []
+        if not chain_res:
+            self._send_json(200, {"symbol": symbol, "available": False, "calls": [], "puts": []})
+            return
+
+        r0 = chain_res[0]
+        quote = r0.get("quote") or {}
+        spot = quote.get("regularMarketPrice") or quote.get("postMarketPrice") or quote.get("preMarketPrice")
+        opts = (r0.get("options") or [{}])[0]
+        exp_ts = opts.get("expirationDate") or ((r0.get("expirationDates") or [None])[0])
+
+        def compact_legs(legs):
+            out = []
+            for c in legs or []:
+                strike = c.get("strike")
+                if strike is None:
+                    continue
+                if spot and spot > 0 and (strike < spot * 0.72 or strike > spot * 1.28):
+                    continue
+                out.append({
+                    "strike": strike,
+                    "last": c.get("lastPrice"),
+                    "bid": c.get("bid"),
+                    "ask": c.get("ask"),
+                    "vol": c.get("volume") or 0,
+                    "oi": c.get("openInterest") or 0,
+                    "iv": c.get("impliedVolatility") or 0,
+                })
+            return out
+
+        payload = {
+            "symbol": symbol,
+            "available": True,
+            "spot": spot,
+            "expirationDate": exp_ts,
+            "calls": compact_legs(opts.get("calls")),
+            "puts": compact_legs(opts.get("puts")),
+            "fetchedAt": int(now * 1000),
+        }
+        with _CACHE_LOCK:
+            _OPTIONS_CACHE[symbol] = {"ts": now, "payload": payload}
+        self._send_json(200, payload)
 
     def _send_json(self, status: int, payload: dict):
         body = json.dumps(payload).encode("utf-8")

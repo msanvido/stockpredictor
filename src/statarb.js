@@ -4,11 +4,11 @@
  * paired with BOCPD spread-break detection as a cointegration stop-loss filter.
  */
 
-import { fetchIntradayBars } from './data.js?v=20261215a';
-import { BOCPDModel } from './bocpd.js?v=20261215a';
-import { fitOrnsteinUhlenbeck } from './quantmath.js?v=20261215a';
+import { fetchIntradayBars } from './data.js?v=20261215b';
+import { BOCPDModel } from './bocpd.js?v=20261215b';
+import { fitOrnsteinUhlenbeck } from './quantmath.js?v=20261215b';
 
-const CACHE_TTL_MS = 60_000;
+const CACHE_TTL_MS = 180_000;
 const barCache = new Map(); // symbol -> { ts, data }
 
 export async function fetchCachedBars(symbol, customProxy = '', forceRefresh = false) {

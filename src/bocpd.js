@@ -107,12 +107,15 @@ export class BOCPDModel {
     const eventSentiment = Number.isFinite(context.eventSentiment)
       ? Math.max(-1.0, Math.min(1.0, context.eventSentiment))
       : 0.0;
+    const vixHazardScale = Number.isFinite(context.vixHazardScale)
+      ? Math.max(0.8, Math.min(1.8, context.vixHazardScale))
+      : 1.0;
 
-    // 1. Volume- & Event-adaptive hazard rate h_t
-    let effH = this.h;
+    // 1. Volume-, VIX- & Event-adaptive hazard rate h_t
+    let effH = this.h * vixHazardScale;
     if (this.volumeAdaptive) {
       const volMultiplier = 0.75 + 0.25 * Math.pow(relVol, 1.35);
-      effH = Math.max(this.h * 0.5, Math.min(Math.min(0.45, this.h * 4.5), this.h * volMultiplier));
+      effH = Math.max(this.h * 0.5, Math.min(Math.min(0.45, this.h * 4.5), effH * volMultiplier));
     }
     if (eventIntensity > 0.01) {
       const eventHazardMult = 1.0 + 0.85 * eventIntensity;

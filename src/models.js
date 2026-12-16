@@ -19,9 +19,59 @@ import {
   hmmFilterStep,
   Z_90,
   calibratedProbUp,
-} from './quantmath.js?v=20261215a';
+} from './quantmath.js?v=20261215b';
 
 export const TRADE_DEADZONE_PCT = 0.05; // 5 bps (0.05%) round-trip spread/slippage deadzone
+
+const SECTOR_ETF_MAP = {
+  TSLA: 'XLY',
+  AMZN: 'XLY',
+  HD: 'XLY',
+  MCD: 'XLY',
+  NKE: 'XLY',
+  META: 'XLC',
+  GOOGL: 'XLC',
+  GOOG: 'XLC',
+  NFLX: 'XLC',
+  DIS: 'XLC',
+  SNAP: 'XLC',
+  NVDA: 'SMH',
+  AMD: 'SMH',
+  AVGO: 'SMH',
+  TSM: 'SMH',
+  INTC: 'SMH',
+  MU: 'SMH',
+  QCOM: 'SMH',
+  MSFT: 'IGV',
+  ORCL: 'IGV',
+  CRM: 'IGV',
+  PLTR: 'IGV',
+  ADBE: 'IGV',
+  NOW: 'IGV',
+  PANW: 'IGV',
+  AAPL: 'XLK',
+  IBM: 'XLK',
+  CSCO: 'XLK',
+  JPM: 'XLF',
+  BAC: 'XLF',
+  GS: 'XLF',
+  MS: 'XLF',
+  V: 'XLF',
+  MA: 'XLF',
+  COIN: 'XLF',
+  UNH: 'XLV',
+  LLY: 'XLV',
+  JNJ: 'XLV',
+  PFE: 'XLV',
+  XOM: 'XLE',
+  CVX: 'XLE',
+};
+
+export function getSectorEtfForTicker(ticker) {
+  const sym = (ticker || '').trim().toUpperCase();
+  if (sym === 'QQQ' || sym === 'SPY' || sym === 'IWM') return 'XLK';
+  return SECTOR_ETF_MAP[sym] || 'XLK';
+}
 
 export class OrderFlowModel {
   constructor({ cmfWindow = 12, vwapWindow = 78, volBaselineWindow = 24 } = {}) {
@@ -46,10 +96,10 @@ export class OrderFlowModel {
   }
 
   /**
-   * Strictly causal update using the bar's OHLCV data.
-   * Relative volume is computed against PRIOR bars before pushing current volume.
+   * Strictly causal update using the bar's OHLCV data, optional Time-of-Day
+   * relative volume baseline (todRelVol), and optional live Level-1 OFI [-1, 1].
    */
-  update(bar) {
+  update(bar, todRelVol = null, liveOfi = null) {
     const { open, high, low, close, volume = 0 } = bar;
     const range = high - low;
     // Close Location Value in [-1, +1]; falls back to close-open sign if flat bar
@@ -63,13 +113,18 @@ export class OrderFlowModel {
 
     // Causal relative volume compared to recent non-zero bars
     const nonZeroPrior = this.volHistory.filter((v) => v > 0);
-    let relVol = 1.0;
+    let rawRelVol = 1.0;
     if (volume > 0 && nonZeroPrior.length >= 3) {
       const avgVol = nonZeroPrior.reduce((a, b) => a + b, 0) / nonZeroPrior.length;
       if (avgVol > 0) {
-        relVol = Math.max(0.25, Math.min(4.0, volume / avgVol));
+        rawRelVol = Math.max(0.25, Math.min(4.0, volume / avgVol));
       }
     }
+    // Blend with Time-of-Day seasonality baseline when available to avoid 9:35 AM false spikes
+    const relVol =
+      Number.isFinite(todRelVol) && todRelVol > 0
+        ? Math.max(0.25, Math.min(4.0, 0.65 * todRelVol + 0.35 * rawRelVol))
+        : rawRelVol;
     this.volHistory.push(volume);
     if (this.volHistory.length > this.volBaselineWindow) {
       this.volHistory.shift();
@@ -96,13 +151,17 @@ export class OrderFlowModel {
     const vwap = sumVolVwap > 0 ? sumTpv / sumVolVwap : close;
     const vwapDist = vwap > 0 ? (close - vwap) / vwap : 0;
 
-    // Composite signed order-flow pressure in [-1, 1]
+    // Composite signed order-flow pressure in [-1, 1] (blend real Level-1 OFI when connected)
     const barImpulse = clv * Math.min(1.6, Math.sqrt(relVol));
-    const pressure = Math.max(-1, Math.min(1, 0.58 * cmf + 0.42 * barImpulse));
+    const ohlcvPressure = Math.max(-1, Math.min(1, 0.58 * cmf + 0.42 * barImpulse));
+    const pressure = Number.isFinite(liveOfi)
+      ? Math.max(-1, Math.min(1, 0.60 * ohlcvPressure + 0.40 * Math.max(-1, Math.min(1, liveOfi))))
+      : ohlcvPressure;
 
     this.latest = {
       clv,
       relVol,
+      rawRelVol,
       cmf,
       vwap,
       vwapDist,
@@ -609,76 +668,152 @@ export class CrossAssetModel {
   reset() {
     this.stockRets = [];
     this.benchRets = [];
+    this.sectorRets = [];
     this.stockLogs = [];
     this.benchLogs = [];
-    this.beta = 1.0;
+    this.sectorLogs = [];
+    this.beta = 1.0;        // Market beta (QQQ/SPY)
+    this.sectorBeta = 0.0;  // Residual Sector ETF beta (SMH/IGV/XLY/XLC/XLK)
+    this.hasSector = false;
     this.leadLag = 0;
+    this.sectorLeadLag = 0;
     this.spreadZ = 0;
     this.halfLifeBars = Infinity;
     this.lastBenchRet = 0;
+    this.lastSectorRet = 0;
+    this.vixLevel = null;
+    this.vixChangePct = 0;
+    this.vixRegime = 'NORMAL';
     this.ready = false;
   }
 
-  update(stockClose, benchClose, stockRet = null, benchRet = null) {
+  /**
+   * 2-Factor Market + Sector ETF + VIX Regime causal update.
+   * sectorClose/sectorRet and vixClose/vixRet are optional (backward-compatible with 1-factor calls).
+   */
+  update(
+    stockClose,
+    benchClose,
+    stockRet = null,
+    benchRet = null,
+    sectorClose = null,
+    sectorRet = null,
+    vixClose = null,
+    vixRet = null
+  ) {
+    if (Number.isFinite(vixClose) && vixClose > 0) {
+      this.vixLevel = vixClose;
+      this.vixChangePct = Number.isFinite(vixRet) ? vixRet * 100 : 0;
+      this.vixRegime =
+        vixClose < 15 ? 'CALM' : vixClose < 22 ? 'NORMAL' : vixClose < 30 ? 'ELEVATED' : 'STRESS';
+    }
+
     if (!(stockClose > 0) || !(benchClose > 0)) return this.getTelemetry();
     this.stockLogs.push(Math.log(stockClose));
     this.benchLogs.push(Math.log(benchClose));
+    if (sectorClose > 0) {
+      this.sectorLogs.push(Math.log(sectorClose));
+    } else if (this.sectorLogs.length > 0) {
+      this.sectorLogs.push(this.sectorLogs[this.sectorLogs.length - 1]);
+    }
     if (this.stockLogs.length > this.windowSize) {
       this.stockLogs.shift();
       this.benchLogs.shift();
+      if (this.sectorLogs.length > this.windowSize) this.sectorLogs.shift();
     }
 
     if (stockRet !== null && benchRet !== null && Number.isFinite(stockRet) && Number.isFinite(benchRet)) {
       this.stockRets.push(stockRet);
       this.benchRets.push(benchRet);
       this.lastBenchRet = benchRet;
+      if (sectorRet !== null && Number.isFinite(sectorRet)) {
+        this.sectorRets.push(sectorRet);
+        this.lastSectorRet = sectorRet;
+      } else {
+        this.sectorRets.push(0);
+      }
       if (this.stockRets.length > this.windowSize) {
         this.stockRets.shift();
         this.benchRets.shift();
+        this.sectorRets.shift();
       }
     }
 
     const n = this.stockRets.length;
     if (n >= 20) {
-      // Rolling OLS beta on returns
+      // Rolling OLS Market Beta on returns
       let ms = 0;
       let mb = 0;
+      let msec = 0;
       for (let i = 0; i < n; i++) {
         ms += this.stockRets[i];
         mb += this.benchRets[i];
+        msec += this.sectorRets[i] || 0;
       }
       ms /= n;
       mb /= n;
-      let cov = 0;
+      msec /= n;
+
+      let covM = 0;
       let vb = 0;
+      let vsec = 0;
+      let covMbSec = 0;
+      let covSsec = 0;
       for (let i = 0; i < n; i++) {
         const ds = this.stockRets[i] - ms;
         const db = this.benchRets[i] - mb;
-        cov += ds * db;
+        const dsec = (this.sectorRets[i] || 0) - msec;
+        covM += ds * db;
         vb += db * db;
+        vsec += dsec * dsec;
+        covMbSec += db * dsec;
+        covSsec += ds * dsec;
       }
-      const rawBeta = vb > 1e-12 ? cov / vb : 1.0;
-      this.beta = Math.max(-2.5, Math.min(4.5, rawBeta));
 
-      // Lag-1 lead-lag correlation: Corr(benchRet[t-1], stockRet[t])
+      // 2-Factor orthogonalized OLS when Sector ETF variance is active & distinct from benchmark
+      const det = vb * vsec - covMbSec * covMbSec;
+      if (vsec > 1e-10 && det > 1e-18 && this.sectorLogs.length === this.stockLogs.length) {
+        const rawBetaM = (vsec * covM - covMbSec * covSsec) / det;
+        const rawBetaS = (vb * covSsec - covMbSec * covM) / det;
+        this.beta = Math.max(-2.0, Math.min(3.5, rawBetaM));
+        this.sectorBeta = Math.max(-2.0, Math.min(3.0, rawBetaS));
+        this.hasSector = true;
+      } else {
+        const rawBeta = vb > 1e-12 ? covM / vb : 1.0;
+        this.beta = Math.max(-2.5, Math.min(4.5, rawBeta));
+        this.sectorBeta = 0;
+        this.hasSector = false;
+      }
+
+      // Lag-1 lead-lag correlation: Corr(benchRet[t-1], stockRet[t]) & Sector lead-lag
       let llNum = 0;
       let d1 = 0;
       let d2 = 0;
+      let sLlNum = 0;
+      let sd1 = 0;
       for (let i = 1; i < n; i++) {
         const bPrev = this.benchRets[i - 1] - mb;
+        const secPrev = (this.sectorRets[i - 1] || 0) - msec;
         const sCur = this.stockRets[i] - ms;
         llNum += bPrev * sCur;
         d1 += bPrev * bPrev;
         d2 += sCur * sCur;
+        sLlNum += secPrev * sCur;
+        sd1 += secPrev * secPrev;
       }
       this.leadLag = d1 > 1e-12 && d2 > 1e-12 ? Math.max(-0.4, Math.min(0.4, llNum / Math.sqrt(d1 * d2))) : 0;
+      this.sectorLeadLag =
+        this.hasSector && sd1 > 1e-12 && d2 > 1e-12
+          ? Math.max(-0.4, Math.min(0.4, sLlNum / Math.sqrt(sd1 * d2)))
+          : 0;
 
-      // Beta-adjusted log-price spread & z-score
+      // 2-Factor neutralized log-price spread & z-score
       const mLen = this.stockLogs.length;
       const spread = new Array(mLen);
       let sSum = 0;
       for (let i = 0; i < mLen; i++) {
-        spread[i] = this.stockLogs[i] - this.beta * this.benchLogs[i];
+        const secTerm = this.hasSector && i < this.sectorLogs.length ? this.sectorBeta * this.sectorLogs[i] : 0;
+        spread[i] = this.stockLogs[i] - this.beta * this.benchLogs[i] - secTerm;
         sSum += spread[i];
       }
       const sMean = sSum / mLen;
@@ -699,9 +834,15 @@ export class CrossAssetModel {
     return {
       ready: this.ready,
       beta: this.beta,
+      sectorBeta: this.sectorBeta,
+      hasSector: this.hasSector,
       leadLag: this.leadLag,
+      sectorLeadLag: this.sectorLeadLag,
       spreadZ: this.spreadZ,
       halfLifeBars: this.halfLifeBars,
+      vixLevel: this.vixLevel,
+      vixChangePct: this.vixChangePct,
+      vixRegime: this.vixRegime,
     };
   }
 
@@ -711,6 +852,8 @@ export class CrossAssetModel {
     const hasReversion =
       this.ready && Number.isFinite(this.halfLifeBars) && this.halfLifeBars >= 2 && this.halfLifeBars <= 90;
     const lambda = hasReversion ? -Math.log(2) / this.halfLifeBars : 0;
+    // During VIX stress (>25), weaken mean-reversion conviction slightly
+    const vixRevDamp = this.vixLevel && this.vixLevel > 25 ? 0.78 : 1.0;
 
     for (const item of horizons) {
       const key = typeof item === 'object' ? item.key : item;
@@ -729,23 +872,22 @@ export class CrossAssetModel {
         continue;
       }
 
-      // 1. Short-horizon benchmark lead-lag impulse (scales down smoothly for +1m, decays after +15m)
-      const leadWeight =
-        Math.abs(this.leadLag) > 0.03
-          ? this.leadLag * Math.pow(0.7, Math.max(0, k - 1)) * Math.min(1, k)
-          : 0;
+      // 1. Short-horizon Market + Sector lead-lag impulse
+      const decayK = Math.pow(0.7, Math.max(0, k - 1)) * Math.min(1, k);
+      const leadWeight = Math.abs(this.leadLag) > 0.03 ? this.leadLag * decayK : 0;
       const leadSignal = leadWeight * this.lastBenchRet * Math.max(0.5, Math.min(2.5, Math.abs(this.beta)));
+      const secLeadW = this.hasSector && Math.abs(this.sectorLeadLag) > 0.03 ? this.sectorLeadLag * decayK : 0;
+      const secLeadSignal = secLeadW * this.lastSectorRet * Math.max(0.3, Math.min(2.0, Math.abs(this.sectorBeta)));
 
-      // 2. Beta-adjusted residual spread reversion toward benchmark equilibrium
+      // 2. 2-Factor residual spread reversion toward Market + Sector equilibrium
       let residualRevert = 0;
       if (hasReversion && Math.abs(this.spreadZ) > 0.35) {
         const revertFrac = 1 - Math.exp(lambda * k);
-        // Scale z-score reversion smoothly in return units
-        residualRevert = -Math.max(-2.5, Math.min(2.5, this.spreadZ)) * safeStd * 0.45 * revertFrac;
+        residualRevert = -Math.max(-2.5, Math.min(2.5, this.spreadZ)) * safeStd * 0.45 * revertFrac * vixRevDamp;
       }
 
       const maxMove = safeStd * Math.sqrt(k) * 1.15;
-      const logRetK = Math.max(-maxMove, Math.min(maxMove, leadSignal + residualRevert));
+      const logRetK = Math.max(-maxMove, Math.min(maxMove, leadSignal + secLeadSignal + residualRevert));
 
       out[key] = {
         key,
@@ -878,6 +1020,33 @@ export class HorizonAdaptiveWeighter {
     }
     return out;
   }
+
+  exportState() {
+    const out = {};
+    for (const k of Object.keys(this.byHorizon)) {
+      out[k] = {
+        ewmaLoss: { ...this.byHorizon[k].ewmaLoss },
+        counts: { ...this.byHorizon[k].counts },
+      };
+    }
+    return out;
+  }
+
+  importState(saved) {
+    if (!saved || typeof saved !== 'object') return;
+    for (const k of Object.keys(saved)) {
+      const s = saved[k];
+      if (!s || !s.ewmaLoss) continue;
+      if (!this.byHorizon[k]) this.byHorizon[k] = new AdaptiveEnsembleWeighter(this.opts);
+      // Warm-start prior from previous sessions with gentle count damping so current session still adapts rapidly
+      for (const m of Object.keys(s.ewmaLoss)) {
+        if (Number.isFinite(s.ewmaLoss[m])) {
+          this.byHorizon[k].ewmaLoss[m] = s.ewmaLoss[m];
+          this.byHorizon[k].counts[m] = Math.min(12, Number(s.counts?.[m]) || 3);
+        }
+      }
+    }
+  }
 }
 
 export function enrichModelQuantiles(currentPrice, fc, basePredStd = 0.002) {
@@ -904,11 +1073,21 @@ export function buildEnsembleForecast(
   modelForecasts,
   horizons = [1, 3, 6, 12],
   weightsByHorizon = null,
-  fallbackPredStd = 0.002
+  fallbackPredStd = 0.002,
+  calibrationCtx = null
 ) {
   const out = {};
   const availableModels = Object.keys(modelForecasts).filter((m) => modelForecasts[m]);
   if (availableModels.length === 0) return out;
+
+  const tod = calibrationCtx?.tod || null;
+  const micro1m = calibrationCtx?.micro1m || null;
+  const options = calibrationCtx?.options || null;
+  const calibrator = calibrationCtx?.calibrator || null;
+  const liveOfi = calibrationCtx?.liveOfi || null;
+
+  const MOMENTUM_MODELS = new Set(['BOCPD', 'OrderFlow', 'EMA+Vol', 'RegimeHMM']);
+  const REVERSION_MODELS = new Set(['OU-GARCH', 'AR(1)', 'MarketBeta']);
 
   for (const item of horizons) {
     const key = typeof item === 'object' ? item.key : item;
@@ -924,7 +1103,19 @@ export function buildEnsembleForecast(
     for (const m of availableModels) {
       const fc = modelForecasts[m]?.[key];
       if (!fc || !Number.isFinite(fc.price)) continue;
-      const w = wMap?.[m] ?? 1 / availableModels.length;
+      let w = wMap?.[m] ?? 1 / availableModels.length;
+
+      // Time-of-Day Session Phase & Options GEX Regime dynamic tilting:
+      // OPEN/CLOSE & Negative GEX favor momentum; MIDDAY & Positive GEX favor mean-reversion
+      if (tod) {
+        if (MOMENTUM_MODELS.has(m)) w *= tod.momentumMult || 1.0;
+        else if (REVERSION_MODELS.has(m)) w *= tod.reversionMult || 1.0;
+      }
+      if (options?.available) {
+        if (REVERSION_MODELS.has(m)) w *= options.reversionBoost || 1.0;
+        else if (MOMENTUM_MODELS.has(m)) w *= 2 - (options.reversionBoost || 1.0);
+      }
+
       const logRet = Math.log(Math.max(fc.price, 1e-6) / currentPrice);
       const sig = Number.isFinite(fc.sigmaK) && fc.sigmaK > 0
         ? fc.sigmaK
@@ -935,8 +1126,22 @@ export function buildEnsembleForecast(
     }
     if (weightSum <= 0) continue;
 
-    const price = weightedPrice / weightSum;
-    const ensLogRet = Math.log(Math.max(price, 1e-6) / currentPrice);
+    let price = weightedPrice / weightSum;
+    let ensLogRet = Math.log(Math.max(price, 1e-6) / currentPrice);
+
+    // 1-Minute Microstructure refinement for +1m and +5m horizons
+    if (micro1m?.ready && (key === '1m' || key === '5m')) {
+      const microDelta = key === '1m' ? micro1m.signal1mLogRet : micro1m.signal5mLogRet * 0.45;
+      ensLogRet += microDelta;
+      price = currentPrice * Math.exp(ensLogRet);
+    }
+
+    // Live Level-1 Order Flow Imbalance (OFI) refinement for +1m and +5m when connected
+    if (liveOfi?.connected && Number.isFinite(liveOfi.ofi) && (key === '1m' || key === '5m')) {
+      const ofiScale = key === '1m' ? 0.25 : 0.14;
+      ensLogRet += liveOfi.ofi * Math.max(fallbackPredStd, 1e-4) * Math.sqrt(k) * ofiScale;
+      price = currentPrice * Math.exp(ensLogRet);
+    }
 
     // Law of total variance: blend within-model variance + cross-model disagreement variance
     let withinVar = 0;
@@ -948,16 +1153,20 @@ export function buildEnsembleForecast(
       betweenVar += nw * (mem.logRet - ensLogRet) ** 2;
       if (mem.dir === 'UP') upCount += 1;
     }
-    const ensSigmaK = Math.sqrt(Math.max(withinVar + betweenVar, 1e-10));
-    const p10 = currentPrice * Math.exp(ensLogRet - Z_90 * ensSigmaK);
-    const p90 = currentPrice * Math.exp(ensLogRet + Z_90 * ensSigmaK);
-    const probUp = calibratedProbUp(ensLogRet, ensSigmaK);
+    let ensSigmaK = Math.sqrt(Math.max(withinVar + betweenVar, 1e-10));
+
+    // Options IV forward volatility scaling
+    if (options?.available && Number.isFinite(options.volScale)) {
+      ensSigmaK *= options.volScale;
+    }
+
+    let p10 = currentPrice * Math.exp(ensLogRet - Z_90 * ensSigmaK);
+    let p90 = currentPrice * Math.exp(ensLogRet + Z_90 * ensSigmaK);
+    let probUp = calibratedProbUp(ensLogRet, ensSigmaK);
     const majorityDir = upCount * 2 >= members.length ? 'UP' : 'DOWN';
     const majorityShare = Math.max(upCount, members.length - upCount) / Math.max(1, members.length);
 
-    const expectedPct = ((price / currentPrice) - 1) * 100;
-    const inDeadzone = Math.abs(expectedPct) < TRADE_DEADZONE_PCT;
-    out[key] = {
+    let itemOut = {
       key,
       steps: k,
       minutes: Math.round(k * 5),
@@ -971,10 +1180,17 @@ export function buildEnsembleForecast(
       majorityDir,
       majorityShare,
       direction: price >= currentPrice ? 'UP' : 'DOWN',
-      signal: inDeadzone ? 'HOLD' : price >= currentPrice ? 'UP' : 'DOWN',
-      inDeadzone,
-      expectedPct,
+      signal: Math.abs(((price / currentPrice) - 1) * 100) < TRADE_DEADZONE_PCT ? 'HOLD' : price >= currentPrice ? 'UP' : 'DOWN',
+      inDeadzone: Math.abs(((price / currentPrice) - 1) * 100) < TRADE_DEADZONE_PCT,
+      expectedPct: ((price / currentPrice) - 1) * 100,
     };
+
+    // Online Adaptive Conformal Inference (ACI) + Logit Temperature Calibration
+    if (calibrator) {
+      itemOut = calibrator.calibrateForecastItem(key, currentPrice, itemOut);
+    }
+
+    out[key] = itemOut;
   }
   return out;
 }

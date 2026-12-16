@@ -2440,6 +2440,101 @@
   .danger-text {
     color: #fda4af;
   }
+
+  .edge-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+
+  .mini-link-btn {
+    background: rgba(59, 130, 246, 0.12);
+    border: 1px solid rgba(59, 130, 246, 0.35);
+    border-radius: var(--radius-pill);
+    color: #93c5fd;
+    font-family: var(--font-sans);
+    font-size: 0.66rem;
+    font-weight: 600;
+    padding-block: 2px;
+    padding-inline: 8px;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .mini-link-btn:hover {
+    background: rgba(59, 130, 246, 0.24);
+    border-color: rgba(96, 165, 250, 0.65);
+    color: #dbeafe;
+  }
+
+  .llm-debate-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding-block: 4px;
+    padding-inline: 9px;
+    border-radius: var(--radius-pill);
+    background: rgba(250, 204, 21, 0.08);
+    border: 1px solid rgba(250, 204, 21, 0.25);
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: #fde68a;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .llm-debate-toggle input {
+    accent-color: #facc15;
+    margin: 0;
+  }
+
+  .llm-debate-box {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: rgba(250, 204, 21, 0.06);
+    border: 1px solid rgba(250, 204, 21, 0.22);
+    font-size: 0.77rem;
+    line-height: 1.45;
+  }
+
+  .llm-debate-col strong {
+    display: block;
+    font-size: 0.69rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin-block-end: 3px;
+  }
+
+  .llm-prompt-dialog {
+    inline-size: min(760px, calc(100vw - 24px));
+  }
+
+  .llm-prompt-section h4 {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    margin: 0 0 6px;
+  }
+
+  .llm-prompt-pre {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: rgba(5, 8, 16, 0.88);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-block-size: 260px;
+    overflow: auto;
+  }
 }
 
 @layer utilities {

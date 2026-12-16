@@ -1,4 +1,4 @@
-import { BOCPDModel } from './bocpd.js?v=20261215a';
+import { BOCPDModel } from './bocpd.js?v=20261215b';
 import {
   EMATrendModel,
   AR1MeanReversionModel,
@@ -8,10 +8,11 @@ import {
   CrossAssetModel,
   HorizonAdaptiveWeighter,
   TRADE_DEADZONE_PCT,
+  getSectorEtfForTicker,
   evaluateDirectionalOutcome,
   enrichModelQuantiles,
   buildEnsembleForecast,
-} from './models.js?v=20261215a';
+} from './models.js?v=20261215b';
 import {
   sharpeRatio,
   sharpeTStat,
@@ -26,19 +27,41 @@ import {
   brierScore,
   forecastSkillScore,
   informationRatio,
-} from './quantmath.js?v=20261215a';
-import { fetchIntradayBars, fetchOneMinuteBars } from './data.js?v=20261215a';
-import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261215a';
-import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261215a';
+} from './quantmath.js?v=20261215b';
+import { fetchIntradayBars, fetchOneMinuteBars } from './data.js?v=20261215b';
+import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261215b';
+import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261215b';
+import {
+  TimeOfDayProfile,
+  extractMicrostructure1m,
+  AdaptiveConformalCalibrator,
+} from './calibration.js?v=20261215b';
+import { fetchOptionsAnalytics } from './options.js?v=20261215b';
+import {
+  WS_PROVIDERS,
+  loadWsConfig,
+  saveWsConfig,
+  clearWsKeys,
+  isWsConfigured,
+  LiveOrderBookClient,
+} from './orderbook.js?v=20261215b';
+import {
+  loadTickerPersistedState,
+  saveTickerPersistedState,
+  saveScoredCalls,
+  loadScoredHistory,
+  clearPersistedHistory,
+} from './storage.js?v=20261215b';
 import {
   LLM_PROVIDERS,
   loadLlmConfig,
   saveLlmConfig,
   clearLlmApiKey,
   isLlmConfigured,
+  buildForecastPrompt,
   requestLlmForecast,
-} from './llm.js?v=20261215a';
-import { StockForecastChart } from './chart.js?v=20261215a';
+} from './llm.js?v=20261215b';
+import { StockForecastChart } from './chart.js?v=20261215b';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -138,7 +161,23 @@ class StockPredictorApp {
     this.benchSymbol = 'QQQ';
     this.benchBars = [];
     this.benchByTime = new Map();
+    this.sectorSymbol = 'XLK';
+    this.sectorBars = [];
+    this.sectorByTime = new Map();
+    this.vixBars = [];
+    this.vixByTime = new Map();
     this.statArbSeq = 0;
+
+    // Advanced Quant Edge engines (TOD, 1m Microstructure, Options GEX, Conformal ACI, IndexedDB, L1 OFI)
+    this.todProfile = new TimeOfDayProfile();
+    this.calibrator = new AdaptiveConformalCalibrator(HORIZON_KEYS);
+    this.lastMicro1m = null;
+    this.optionsData = null;
+    this.persistedState = null;
+    this.persistedHistory = [];
+    this.wsConfig = loadWsConfig();
+    this.orderBook = new LiveOrderBookClient((snap) => this.handleOrderBookUpdate(snap));
+    this.liveOfiSnapshot = this.orderBook.getSnapshot();
 
     this.tickerEvents = [];
     this.corporateActions = [];
@@ -174,8 +213,10 @@ class StockPredictorApp {
 
     this.chart = new StockForecastChart(document.getElementById('forecastChart'));
     this.bindUI();
+    this.bindEdgeAndWsUI();
     this.renderTickerPills();
     this.updateLlmConfigUI();
+    this.updateOfiCardUI();
     this.startCountdownTicker();
     this.loadTicker(this.activeTicker);
   }
@@ -675,13 +716,31 @@ class StockPredictorApp {
     try {
       const customProxy = document.getElementById('proxyInput')?.value || '';
       const benchSym = symbol === 'QQQ' ? 'SPY' : 'QQQ';
+      const sectorSym = getSectorEtfForTicker(symbol);
+      const fetchSector = sectorSym && sectorSym !== symbol && sectorSym !== benchSym;
       this.benchSymbol = benchSym;
+      this.sectorSymbol = fetchSector ? sectorSym : benchSym;
 
-      const [data, benchData, oneMinBars, eventsData] = await Promise.all([
+      const [
+        data,
+        benchData,
+        sectorData,
+        vixData,
+        oneMinBars,
+        eventsData,
+        optionsData,
+        persistedState,
+        persistedHistory,
+      ] = await Promise.all([
         fetchIntradayBars(symbol, customProxy),
         fetchCachedBars(benchSym, customProxy).catch(() => null),
+        fetchSector ? fetchCachedBars(sectorSym, customProxy).catch(() => null) : Promise.resolve(null),
+        fetchCachedBars('^VIX', customProxy).catch(() => null),
         fetchOneMinuteBars(symbol, customProxy).catch(() => null),
         fetchTickerEvents(symbol, customProxy).catch(() => null),
+        fetchOptionsAnalytics(symbol).catch(() => null),
+        loadTickerPersistedState(symbol).catch(() => null),
+        loadScoredHistory(symbol, 300).catch(() => []),
       ]);
       if (seq !== this.loadSeq) return; // ignore stale fetch from an earlier ticker click
 
@@ -690,9 +749,17 @@ class StockPredictorApp {
       this.dataSource = data.source || '';
       this.benchBars = benchData?.bars || [];
       this.benchByTime = new Map(this.benchBars.map((b) => [b.time, b]));
+      this.sectorBars = sectorData?.bars || [];
+      this.sectorByTime = new Map(this.sectorBars.map((b) => [b.time, b]));
+      this.vixBars = vixData?.bars || [];
+      this.vixByTime = new Map(this.vixBars.map((b) => [b.time, b]));
       this.oneMinBars = oneMinBars || [];
       this.oneMinCloseByTime = new Map(this.oneMinBars.map((b) => [b.time, b.close]));
       this.latestOneMinTime = this.oneMinBars.length ? this.oneMinBars[this.oneMinBars.length - 1].time : 0;
+      this.optionsData = optionsData || null;
+      this.persistedState = persistedState || null;
+      this.persistedHistory = Array.isArray(persistedHistory) ? persistedHistory : [];
+      this.orderBook.connect(this.wsConfig, symbol);
       this.tickerEvents = eventsData?.events || [];
       this.corporateActions = eventsData?.corporateActions || [];
       this.dividendInfo = eventsData?.dividendInfo || null;
@@ -706,8 +773,9 @@ class StockPredictorApp {
       // Keep up to the most recent 320 bars so BOCPD & scoring stay fast and responsive
       this.allBars = data.bars.length > 320 ? data.bars.slice(-320) : data.bars;
 
-      if (this.mode === 'replay' && this.allBars.length > 90) {
-        const split = this.allBars.length - 36;
+      if (this.mode === 'replay' && this.allBars.length >= 60) {
+        const queueLen = Math.min(36, Math.max(12, Math.floor(this.allBars.length * 0.3)));
+        const split = this.allBars.length - queueLen;
         this.visibleBars = this.allBars.slice(0, split);
         this.replayQueue = this.allBars.slice(split);
       } else {
@@ -735,8 +803,10 @@ class StockPredictorApp {
         data.source
       );
 
-      // Refresh Stat-Arb scanner strictly for the active stock (uses 60s peer bar cache)
-      this.refreshStatArb(false);
+      // Refresh Stat-Arb scanner strictly for the active stock (staggered slightly to avoid Yahoo burst 429s)
+      setTimeout(() => {
+        if (seq === this.loadSeq) this.refreshStatArb(false);
+      }, 250);
     } finally {
       if (seq === this.loadSeq) {
         this.setLoadingState(false);
@@ -756,6 +826,15 @@ class StockPredictorApp {
     this.hmm = new RegimeHMMModel();
     this.crossAsset = new CrossAssetModel();
     this.weighter = new HorizonAdaptiveWeighter(HORIZON_KEYS);
+    this.todProfile = new TimeOfDayProfile();
+    this.calibrator = new AdaptiveConformalCalibrator(HORIZON_KEYS);
+    // Warm-start online Hedge weights & Adaptive Conformal Calibration from browser IndexedDB
+    if (this.persistedState?.hedgeWeights) {
+      this.weighter.importState(this.persistedState.hedgeWeights);
+    }
+    if (this.persistedState?.conformalState) {
+      this.calibrator.importState(this.persistedState.conformalState);
+    }
     this.predictions = [];
     this.lockedLivePredictions = new Map(); // immutable live calls so published predictions never rewrite retroactively
     this.regimeShiftIndices = [];
@@ -776,6 +855,8 @@ class StockPredictorApp {
     let latestState = null;
     let latestVolScale = 1.0;
     let prevBenchClose = null;
+    let prevSectorClose = null;
+    let prevVixClose = null;
     const activeEvents = this.getAllActiveEvents();
     let latestEventPulse = { intensity: 0, sentiment: 0, activeCount: 0, earningsProximityBoost: 0, latestEvent: null };
 
@@ -813,17 +894,24 @@ class StockPredictorApp {
             latestVolScale,
             latestState.predStd,
             mBar.time,
-            ['1m']
+            ['1m'],
+            isFinalBar
           );
         }
       }
 
-      const flow = this.orderFlow.update(bar);
+      const rawLogRet = i > 0 ? Math.log(bar.close / this.visibleBars[i - 1].close) : null;
+      const tod = this.todProfile.update(bar, rawLogRet);
+      const todRelVol = tod.priorDaysCount >= 1 ? tod.relVolTod : null;
+      const liveOfiVal = isFinalBar && this.liveOfiSnapshot?.connected ? this.liveOfiSnapshot.ofi : null;
+      const flow = this.orderFlow.update(bar, todRelVol, liveOfiVal);
       this.ema.update(bar.close, this.volumeAdaptive ? flow.relVol : 1.0);
       const benchBar = this.benchByTime.get(bar.time);
+      const sectorBar = this.sectorByTime.get(bar.time);
+      const vixBar = this.vixByTime.get(bar.time);
 
       if (i > 0) {
-        const logRet = Math.log(bar.close / this.visibleBars[i - 1].close);
+        const logRet = rawLogRet;
         latestEventPulse = evaluateEventPulseAt(bar.time, activeEvents, this.daysToEarnings, {
           bars: this.visibleBars,
           barIdx: i,
@@ -832,11 +920,14 @@ class StockPredictorApp {
           recentStd: latestState?.predStd || initVol || 0.002,
           peadBias: this.peadProfile?.peadBias || 0,
         });
+        const vixLevelNow = vixBar?.close ?? prevVixClose;
+        const vixHazardScale = vixLevelNow > 28 ? 1.32 : vixLevelNow > 22 ? 1.14 : 1.0;
         latestState = this.bocpd.update(logRet, {
           relVol: flow.relVol,
           orderFlow: flow.pressure,
           eventIntensity: latestEventPulse.intensity,
           eventSentiment: latestEventPulse.sentiment,
+          vixHazardScale,
         });
         this.ar1.update(logRet);
         this.ouGarch.update(bar.close, logRet);
@@ -844,8 +935,21 @@ class StockPredictorApp {
 
         if (benchBar && benchBar.close > 0) {
           const bRet = prevBenchClose ? Math.log(benchBar.close / prevBenchClose) : null;
-          this.crossAsset.update(bar.close, benchBar.close, logRet, bRet);
+          const sRet = sectorBar?.close > 0 && prevSectorClose ? Math.log(sectorBar.close / prevSectorClose) : null;
+          const vRet = vixBar?.close > 0 && prevVixClose ? Math.log(vixBar.close / prevVixClose) : null;
+          this.crossAsset.update(
+            bar.close,
+            benchBar.close,
+            logRet,
+            bRet,
+            sectorBar?.close || null,
+            sRet,
+            vixBar?.close || null,
+            vRet
+          );
           prevBenchClose = benchBar.close;
+          if (sectorBar?.close > 0) prevSectorClose = sectorBar.close;
+          if (vixBar?.close > 0) prevVixClose = vixBar.close;
         }
 
         latestVolScale = initVol / Math.max(latestState.predStd, 1e-6);
@@ -864,14 +968,26 @@ class StockPredictorApp {
             latestVolScale,
             latestState.predStd,
             anchorTime,
-            horizonsToRecord
+            horizonsToRecord,
+            isFinalBar
           );
         }
       } else {
         this.ouGarch.update(bar.close, null);
         if (benchBar && benchBar.close > 0) {
-          this.crossAsset.update(bar.close, benchBar.close, null, null);
+          this.crossAsset.update(
+            bar.close,
+            benchBar.close,
+            null,
+            null,
+            sectorBar?.close || null,
+            null,
+            vixBar?.close || null,
+            null
+          );
           prevBenchClose = benchBar.close;
+          if (sectorBar?.close > 0) prevSectorClose = sectorBar.close;
+          if (vixBar?.close > 0) prevVixClose = vixBar.close;
         }
       }
     }
@@ -902,6 +1018,7 @@ class StockPredictorApp {
 
     this.lastEventPulse = latestEventPulse;
     this.renderDashboard(latestState, latestVolScale, false);
+    this.persistLearningStateAsync();
   }
 
   scoreOneMinuteAt(barIdx, minuteTimeMs, minuteClose) {
@@ -944,7 +1061,7 @@ class StockPredictorApp {
     return mapped;
   }
 
-  recordPredictionsAtBar(barIdx, bar, volScale, predStd = 0.002, anchorTimeMs = null, onlyHorizons = null) {
+  recordPredictionsAtBar(barIdx, bar, volScale, predStd = 0.002, anchorTimeMs = null, onlyHorizons = null, isFinalBar = false) {
     const originTime = anchorTimeMs ?? bar.time;
     const allSpecs = buildHorizonSpecs(originTime);
     const specs = onlyHorizons ? allSpecs.filter((s) => onlyHorizons.includes(s.key)) : allSpecs;
@@ -970,7 +1087,15 @@ class StockPredictorApp {
       'EMA+Vol': eFc,
       'AR(1)': aFc,
     };
-    const ensFc = buildEnsembleForecast(bar.close, ensInputs, specs, weightsByHorizon, predStd);
+    const micro1m = extractMicrostructure1m(this.oneMinBars, originTime);
+    const calibrationCtx = {
+      tod: this.todProfile.latest,
+      micro1m,
+      options: isFinalBar ? this.optionsData : null,
+      calibrator: this.calibrator,
+      liveOfi: isFinalBar ? this.liveOfiSnapshot : null,
+    };
+    const ensFc = buildEnsembleForecast(bar.close, ensInputs, specs, weightsByHorizon, predStd, calibrationCtx);
 
     const modelMap = {
       BOCPD: bFc,
@@ -1102,10 +1227,22 @@ class StockPredictorApp {
       p.idioEdgePct = dirSign * idioRetPct;
     }
 
-    if (p.model !== 'Ensemble' && outcome.outcomeType !== 'flat' && outcome.outcomeType !== 'hold') {
+    if (p.model !== 'Ensemble' && p.model !== 'LLM' && outcome.outcomeType !== 'flat' && outcome.outcomeType !== 'hold') {
       // Calibrated Hedge loss: 70% Asymmetric Directional Loss + 30% Quantile Pinball Loss
       const calibratedLoss = 0.70 * outcome.asymLossPct + 0.30 * p.pinballPct;
       this.weighter.observe(p.horizonKey, p.model, calibratedLoss);
+    }
+
+    if (p.model === 'Ensemble') {
+      // Online Adaptive Conformal Inference (ACI) + Logit Temperature calibration
+      this.calibrator.observe(p.horizonKey, {
+        originPrice: p.originPrice,
+        actualPrice: resolvedPrice,
+        p10Price: p.p10Price,
+        p90Price: p.p90Price,
+        probUp: p.probUp,
+        isFlat: outcome.outcomeType === 'flat',
+      });
     }
 
     if (p.model === 'Ensemble' && p.horizonKey === '15m') {
@@ -1352,6 +1489,15 @@ class StockPredictorApp {
     const weightsByHorizon = this.weighter.getAllWeights(this.volumeAdaptive, useMarketBeta);
     const activeHorizonWeights = weightsByHorizon[this.errorHorizonKey] || weightsByHorizon['15m'];
 
+    this.lastMicro1m = extractMicrostructure1m(this.oneMinBars, liveAnchorTime);
+    const liveCalCtx = {
+      tod: this.todProfile.latest,
+      micro1m: this.lastMicro1m,
+      options: this.optionsData,
+      calibrator: this.calibrator,
+      liveOfi: this.liveOfiSnapshot,
+    };
+
     const ensembleFc = buildEnsembleForecast(
       lastBar.close,
       {
@@ -1365,7 +1511,8 @@ class StockPredictorApp {
       },
       specs,
       weightsByHorizon,
-      latestState.predStd
+      latestState.predStd,
+      liveCalCtx
     );
 
     // 1. Price KPI (with real-time price & full date/time)
@@ -1662,6 +1809,9 @@ class StockPredictorApp {
 
     // Update Quant Risk, Regime & Statistical Significance Diagnostics (Levels 2, 5, 8, 10)
     this.renderQuantDiagnostics(ouGarchFc, filteredErrors, startIdx);
+
+    // Update Options GEX, TOD/1m Microstructure, 2-Factor VIX, Conformal ACI & L1 OFI Strip
+    this.renderEdgeDiagnostics(latestState);
 
     // Accuracy Scorecard, Live Ledger, LLM Panel & News/Catalysts Feed
     this.renderScorecard(activeHorizonWeights, windowWinnerModel);
@@ -2495,6 +2645,9 @@ class StockPredictorApp {
           }
           if (isImminent) bits.push('Pre-earnings vol boost active');
           earnSub = bits.join(' · ') || 'Scheduled report';
+        } else if (this.peadProfile?.total >= 2) {
+          earnVal = `Last Qtr ${escapeHtml(eInfo?.lastSurprise?.surprisePct || '')}`.trim();
+          earnSub = `PEAD ${escapeHtml(this.peadProfile.label)}`;
         }
 
         const div = this.dividendInfo;
@@ -3035,6 +3188,7 @@ class StockPredictorApp {
     const askBtn = document.getElementById('askLlmBtn');
     const runBtn = document.getElementById('llmRunBtn');
     const panelEl = document.getElementById('llmPanel');
+    const debateMode = Boolean(document.getElementById('llmDebateToggle')?.checked);
 
     this.llmInFlight = true;
     if (askBtn) askBtn.disabled = true;
@@ -3042,10 +3196,11 @@ class StockPredictorApp {
     panelEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
     if (bodyEl) {
+      const modeLabel = debateMode ? 'Bull-vs-Bear Debate + forecast' : 'on-demand forecast';
       bodyEl.innerHTML = `
         <div class="llm-loading">
           <div class="loading-spinner" aria-hidden="true"></div>
-          <span>Requesting on-demand forecast for <strong>${escapeHtml(sym)}</strong> from <strong>${escapeHtml(this.llmConfig.model)}</strong>…</span>
+          <span>Requesting ${modeLabel} for <strong>${escapeHtml(sym)}</strong> from <strong>${escapeHtml(this.llmConfig.model)}</strong>…</span>
         </div>
       `;
     }
@@ -3054,54 +3209,9 @@ class StockPredictorApp {
       const liveAnchorTime = this.getLiveAnchorTime(lastBar);
       const specs = buildHorizonSpecs(liveAnchorTime);
       const currentPrice = this.mode === 'live' ? (this.liveQuote?.livePrice ?? lastBar.close) : lastBar.close;
+      const promptContext = this.buildCurrentLlmPromptContext();
 
-      const flow = this.orderFlow.latest;
-      const ouTel = this.ouGarch.getTelemetry();
-      const hmmTel = this.hmm.getTelemetry();
-      const annVol = this.lastState.predStd * Math.sqrt(252 * 78) * 100;
-      const allEvents = this.getAllActiveEvents();
-      const pulse = evaluateEventPulseAt(lastBar.time, allEvents, this.daysToEarnings, {
-        bars: this.visibleBars,
-        barIdx: this.visibleBars.length - 1,
-        benchByTime: this.benchByTime,
-        beta: this.crossAsset.ready ? this.crossAsset.beta : 1.0,
-        recentStd: this.lastState.predStd || 0.002,
-        peadBias: this.peadProfile?.peadBias || 0,
-      });
-
-      const promptContext = {
-        symbol: sym,
-        companyName: this.companyName || sym,
-        currentPrice,
-        timestampIso: new Date(liveAnchorTime).toISOString(),
-        recentBars: this.visibleBars.slice(-18),
-        telemetry: {
-          runLen: this.lastState.expRunLen.toFixed(1),
-          cpProbPct: (this.lastState.cpProb * 100).toFixed(2),
-          annVolPct: annVol.toFixed(1),
-          relVol: flow.relVol.toFixed(2),
-          cmfPct: (flow.cmf * 100).toFixed(0),
-          vwap: flow.vwap.toFixed(2),
-          vwapDistPct: (flow.vwapDist * 100).toFixed(2),
-          pressure: flow.pressure.toFixed(2),
-          ouHalfLife: Number.isFinite(ouTel.halfLifeMin) ? `${Math.round(ouTel.halfLifeMin)}m` : 'Trending',
-          rho1: ouTel.rho1.toFixed(2),
-          hmmRegime: hmmTel.regime,
-          hmmBullPct: (hmmTel.bullProb * 100).toFixed(0),
-          benchSymbol: this.benchSymbol,
-          beta: this.crossAsset.ready ? this.crossAsset.beta.toFixed(2) : 'n/a',
-          spreadZ: this.crossAsset.ready ? this.crossAsset.spreadZ.toFixed(2) : 'n/a',
-        },
-        quantForecasts: this.lastQuantForecasts || {},
-        windowWinner: this.lastWindowWinner,
-        earnings: this.earningsInfo,
-        pead: this.peadProfile,
-        dividendInfo: this.dividendInfo,
-        events: allEvents.slice(0, 8),
-        eventPulse: pulse,
-      };
-
-      const result = await requestLlmForecast(this.llmConfig, promptContext, specs);
+      const result = await requestLlmForecast(this.llmConfig, promptContext, specs, { debateMode });
       this.llmForecastByTicker.set(sym, result);
 
       // Record on-demand LLM calls into Live Prediction Ledger so they auto-score as future bars arrive
@@ -3169,7 +3279,7 @@ class StockPredictorApp {
       this.llmInFlight = false;
       if (this.activeTicker === sym && bodyEl) {
         const msg = err?.name === 'AbortError'
-          ? 'LLM request timed out (45s).'
+          ? 'LLM request timed out.'
           : err?.message || 'LLM request failed.';
         bodyEl.innerHTML = `
           <div class="llm-error">
@@ -3188,8 +3298,132 @@ class StockPredictorApp {
     }
   }
 
+  computeLlmTrackRecord() {
+    // Combine scored LLM calls from current session + browser IndexedDB cross-session history
+    const seen = new Set();
+    const scored = [];
+    for (const p of this.predictions) {
+      if (p.model === 'LLM' && p.outcome && p.outcome.outcomeType !== 'flat') {
+        const key = `${p.horizonKey}:${p.originTime}`;
+        seen.add(key);
+        scored.push({
+          horizonKey: p.horizonKey,
+          originTime: p.originTime,
+          originPrice: p.originPrice,
+          predPrice: p.predPrice,
+          actualPrice: p.actualPrice,
+          probUp: p.probUp ?? 0.5,
+          predDir: p.predDir,
+          correct: p.correct,
+          outcomeType: p.outcome.outcomeType,
+          directionalEdgePct: p.outcome.directionalEdgePct,
+        });
+      }
+    }
+    for (const h of this.persistedHistory || []) {
+      if (h.model === 'LLM' && h.outcomeType && h.outcomeType !== 'flat') {
+        const key = `${h.horizonKey}:${h.originTime}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        scored.push(h);
+      }
+    }
+    scored.sort((a, b) => (b.originTime || 0) - (a.originTime || 0));
+    if (scored.length === 0) return null;
+
+    const hits = scored.filter((s) => s.correct).length;
+    const hitRatePct = (hits / scored.length) * 100;
+    const meanEdgePct = scored.reduce((a, s) => a + (s.directionalEdgePct || 0), 0) / scored.length;
+    const avgConfPct =
+      (scored.reduce((a, s) => a + Math.max(s.probUp ?? 0.5, 1 - (s.probUp ?? 0.5)), 0) / scored.length) * 100;
+    const calibrationBiasPct = avgConfPct - hitRatePct;
+
+    return {
+      total: scored.length,
+      hits,
+      hitRatePct,
+      meanEdgePct,
+      calibrationBiasPct,
+      recent: scored.slice(0, 6),
+    };
+  }
+
+  buildCurrentLlmPromptContext() {
+    const lastBar = this.visibleBars[this.visibleBars.length - 1];
+    if (!lastBar || !this.lastState) return null;
+    const liveAnchorTime = this.getLiveAnchorTime(lastBar);
+    const currentPrice = this.mode === 'live' ? (this.liveQuote?.livePrice ?? lastBar.close) : lastBar.close;
+    const flow = this.orderFlow.latest;
+    const ouTel = this.ouGarch.getTelemetry();
+    const hmmTel = this.hmm.getTelemetry();
+    const caTel = this.crossAsset.getTelemetry();
+    const annVol = this.lastState.predStd * Math.sqrt(252 * 78) * 100;
+    const allEvents = this.getAllActiveEvents();
+    const pulse = evaluateEventPulseAt(lastBar.time, allEvents, this.daysToEarnings, {
+      bars: this.visibleBars,
+      barIdx: this.visibleBars.length - 1,
+      benchByTime: this.benchByTime,
+      beta: this.crossAsset.ready ? this.crossAsset.beta : 1.0,
+      recentStd: this.lastState.predStd || 0.002,
+      peadBias: this.peadProfile?.peadBias || 0,
+    });
+
+    return {
+      symbol: this.activeTicker,
+      companyName: this.companyName || this.activeTicker,
+      currentPrice,
+      timestampIso: new Date(liveAnchorTime).toISOString(),
+      recentBars: this.visibleBars.slice(-18),
+      telemetry: {
+        runLen: this.lastState.expRunLen.toFixed(1),
+        cpProbPct: (this.lastState.cpProb * 100).toFixed(2),
+        annVolPct: annVol.toFixed(1),
+        relVol: flow.relVol.toFixed(2),
+        cmfPct: (flow.cmf * 100).toFixed(0),
+        vwap: flow.vwap.toFixed(2),
+        vwapDistPct: (flow.vwapDist * 100).toFixed(2),
+        pressure: flow.pressure.toFixed(2),
+        ouHalfLife: Number.isFinite(ouTel.halfLifeMin) ? `${Math.round(ouTel.halfLifeMin)}m` : 'Trending',
+        rho1: ouTel.rho1.toFixed(2),
+        hmmRegime: hmmTel.regime,
+        hmmBullPct: (hmmTel.bullProb * 100).toFixed(0),
+        benchSymbol: this.benchSymbol,
+        sectorSymbol: this.sectorSymbol,
+        beta: caTel.ready ? caTel.beta.toFixed(2) : 'n/a',
+        sectorBeta: caTel.hasSector ? caTel.sectorBeta.toFixed(2) : 'n/a',
+        vixLevel: caTel.vixLevel ? caTel.vixLevel.toFixed(1) : 'n/a',
+        vixRegime: caTel.vixRegime || 'NORMAL',
+        spreadZ: caTel.ready ? caTel.spreadZ.toFixed(2) : 'n/a',
+      },
+      quantForecasts: this.lastQuantForecasts || {},
+      windowWinner: this.lastWindowWinner,
+      earnings: this.earningsInfo,
+      pead: this.peadProfile,
+      dividendInfo: this.dividendInfo,
+      events: allEvents.slice(0, 8),
+      eventPulse: pulse,
+      options: this.optionsData,
+      tod: this.todProfile.latest,
+      micro1m: this.lastMicro1m,
+      conformal: this.calibrator.getSummary(),
+      liveOfi: this.liveOfiSnapshot,
+      llmTrackRecord: this.computeLlmTrackRecord(),
+    };
+  }
+
   renderLlmPanel() {
     const bodyEl = document.getElementById('llmResultBody');
+    const trackBadge = document.getElementById('llmTrackBadge');
+    const track = this.computeLlmTrackRecord();
+    if (trackBadge) {
+      if (track && track.total > 0) {
+        trackBadge.hidden = false;
+        trackBadge.textContent = `LLM Track: ${track.hitRatePct.toFixed(0)}% (${track.hits}/${track.total})`;
+        trackBadge.className = `badge ${track.hitRatePct >= 55 ? 'up' : track.hitRatePct < 45 ? 'down' : 'neutral'}`;
+      } else {
+        trackBadge.hidden = true;
+      }
+    }
     if (!bodyEl || this.llmInFlight) return;
 
     const result = this.llmForecastByTicker.get(this.activeTicker);
@@ -3216,6 +3450,9 @@ class StockPredictorApp {
     const contrarianHtml = result.contrarianVsQuant
       ? '<span class="badge contrarian-tag">⚡ CONTRARIAN VS QUANT</span>'
       : '';
+    const debateBadge = result.debateMode
+      ? '<span class="badge warn">Bull vs Bear Debate</span>'
+      : '';
 
     const horizonCardsHtml = HORIZON_KEYS.map((hKey) => {
       const fc = result.forecastMap?.[hKey];
@@ -3233,6 +3470,22 @@ class StockPredictorApp {
         </div>
       `;
     }).join('');
+
+    const debateHtml = result.debateNotes && (result.debateNotes.bullCase || result.debateNotes.bearCase)
+      ? `
+        <div class="llm-debate-box">
+          <div class="llm-debate-col">
+            <strong class="text-up">▲ Bull Case</strong>
+            <span>${escapeHtml(result.debateNotes.bullCase || '—')}</span>
+          </div>
+          <div class="llm-debate-col">
+            <strong class="text-down">▼ Bear Case</strong>
+            <span>${escapeHtml(result.debateNotes.bearCase || '—')}</span>
+          </div>
+          ${result.debateNotes.keyCheck ? `<div class="llm-debate-col"><strong class="text-info">⚖ Deciding Check</strong><span>${escapeHtml(result.debateNotes.keyCheck)}</span></div>` : ''}
+        </div>
+      `
+      : '';
 
     const catsHtml = (result.catalysts || [])
       .map((c) => {
@@ -3254,11 +3507,13 @@ class StockPredictorApp {
           <span class="badge ${biasCls}">${result.bias} ${biasIcon} · ${confPct}% conf</span>
           <span class="badge info">Priced-In: ${escapeHtml(result.pricedInAssessment)}</span>
           ${contrarianHtml}
+          ${debateBadge}
           <span class="badge neutral">${escapeHtml(result.model)}</span>
         </div>
         <span class="muted">As of ${timeStr} (Entry $${result.originPrice.toFixed(2)}) · ${(result.latencyMs / 1000).toFixed(1)}s${tokStr}</span>
       </div>
       ${result.summary ? `<p class="llm-thesis">${escapeHtml(result.summary)}</p>` : ''}
+      ${debateHtml}
       <div class="llm-horizons-grid">${horizonCardsHtml}</div>
       ${catsHtml ? `<div class="llm-cat-list">${catsHtml}</div>` : ''}
       <div class="llm-details-grid">
@@ -3272,6 +3527,273 @@ class StockPredictorApp {
         </div>
       </div>
     `;
+  }
+
+  // =========================================================================
+  // QUANT EDGE STRIP (OPTIONS GEX, TOD, 1m FLOW, 2F VIX, CONFORMAL, IDB, L1 OFI)
+  // =========================================================================
+
+  bindEdgeAndWsUI() {
+    // 1. Live L1 WebSocket Setup Dialog (BYOK browser-local storage)
+    const wsDialog = document.getElementById('wsSetupDialog');
+    const wsForm = document.getElementById('wsSetupForm');
+    const wsProv = document.getElementById('wsProviderSelect');
+    const wsKey = document.getElementById('wsApiKeyInput');
+    const wsSec = document.getElementById('wsApiSecretInput');
+    const wsKeyField = document.getElementById('wsKeyField');
+    const wsSecField = document.getElementById('wsSecretField');
+    const wsHint = document.getElementById('wsProviderHint');
+
+    const syncWsFields = () => {
+      const spec = WS_PROVIDERS[wsProv?.value || 'none'] || WS_PROVIDERS.none;
+      if (wsKeyField) wsKeyField.hidden = !spec.needsKey;
+      if (wsSecField) wsSecField.hidden = !spec.needsSecret;
+      if (wsKey && spec.keyPlaceholder) wsKey.placeholder = spec.keyPlaceholder;
+      if (wsSec && spec.secretPlaceholder) wsSec.placeholder = spec.secretPlaceholder;
+      if (wsHint) wsHint.textContent = spec.hint;
+    };
+
+    const closeWs = () => {
+      if (wsDialog?.open) wsDialog.close();
+    };
+
+    document.getElementById('wsSetupBtn')?.addEventListener('click', () => {
+      if (wsProv) wsProv.value = this.wsConfig.provider || 'none';
+      if (wsKey) wsKey.value = this.wsConfig.apiKey || '';
+      if (wsSec) wsSec.value = this.wsConfig.apiSecret || '';
+      syncWsFields();
+      if (wsDialog && typeof wsDialog.showModal === 'function' && !wsDialog.open) {
+        wsDialog.showModal();
+      }
+    });
+    wsProv?.addEventListener('change', syncWsFields);
+    document.getElementById('wsCloseDialogBtn')?.addEventListener('click', closeWs);
+    document.getElementById('wsCancelBtn')?.addEventListener('click', closeWs);
+    wsDialog?.addEventListener('click', (e) => {
+      if (e.target === wsDialog) closeWs();
+    });
+
+    document.getElementById('wsClearKeyBtn')?.addEventListener('click', () => {
+      this.wsConfig = clearWsKeys();
+      if (wsProv) wsProv.value = 'none';
+      if (wsKey) wsKey.value = '';
+      if (wsSec) wsSec.value = '';
+      syncWsFields();
+      this.orderBook.connect(this.wsConfig, this.activeTicker);
+      this.updateOfiCardUI();
+      closeWs();
+    });
+
+    wsForm?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      this.wsConfig = saveWsConfig({
+        provider: wsProv?.value || 'none',
+        apiKey: wsKey?.value || '',
+        apiSecret: wsSec?.value || '',
+      });
+      this.orderBook.connect(this.wsConfig, this.activeTicker);
+      this.updateOfiCardUI();
+      closeWs();
+    });
+
+    // 2. IndexedDB Reset button for current ticker
+    document.getElementById('clearDbHistoryBtn')?.addEventListener('click', async () => {
+      await clearPersistedHistory(this.activeTicker);
+      this.persistedState = null;
+      this.persistedHistory = [];
+      this.rebuildAndScore();
+    });
+
+    // 3. Live LLM Prompt Preview Modal
+    const pDlg = document.getElementById('llmPromptDialog');
+    const closePrompt = () => {
+      if (pDlg?.open) pDlg.close();
+    };
+    document.getElementById('llmViewPromptBtn')?.addEventListener('click', () => {
+      const ctx = this.buildCurrentLlmPromptContext();
+      if (!ctx) return;
+      const { systemPrompt, userPrompt } = buildForecastPrompt(ctx);
+      const sysEl = document.getElementById('llmPromptSystemPre');
+      const usrEl = document.getElementById('llmPromptUserPre');
+      const noteEl = document.getElementById('llmPromptCharsNote');
+      if (sysEl) sysEl.textContent = systemPrompt;
+      if (usrEl) usrEl.textContent = userPrompt;
+      if (noteEl) {
+        const totalChars = systemPrompt.length + userPrompt.length;
+        noteEl.textContent = `~${Math.round(totalChars / 4)} est. tokens (${totalChars.toLocaleString()} chars)`;
+      }
+      if (pDlg && typeof pDlg.showModal === 'function' && !pDlg.open) {
+        pDlg.showModal();
+      }
+    });
+    document.getElementById('llmPromptCloseBtn')?.addEventListener('click', closePrompt);
+    document.getElementById('llmPromptDoneBtn')?.addEventListener('click', closePrompt);
+    pDlg?.addEventListener('click', (e) => {
+      if (e.target === pDlg) closePrompt();
+    });
+    document.getElementById('llmCopyPromptBtn')?.addEventListener('click', async () => {
+      const sys = document.getElementById('llmPromptSystemPre')?.textContent || '';
+      const usr = document.getElementById('llmPromptUserPre')?.textContent || '';
+      const btn = document.getElementById('llmCopyPromptBtn');
+      try {
+        await navigator.clipboard?.writeText(`SYSTEM:\n${sys}\n\nUSER:\n${usr}`);
+        if (btn) {
+          btn.textContent = 'Copied!';
+          setTimeout(() => {
+            btn.textContent = 'Copy Prompt';
+          }, 1500);
+        }
+      } catch {}
+    });
+  }
+
+  handleOrderBookUpdate(snap) {
+    this.liveOfiSnapshot = snap;
+    this.updateOfiCardUI();
+  }
+
+  updateOfiCardUI() {
+    const valEl = document.getElementById('ofiVal');
+    const badgeEl = document.getElementById('ofiStatusBadge');
+    const footEl = document.getElementById('ofiFootText');
+    if (!valEl || !badgeEl || !footEl) return;
+
+    const s = this.liveOfiSnapshot;
+    if (!s || !isWsConfigured(this.wsConfig)) {
+      valEl.textContent = 'Off';
+      badgeEl.textContent = 'OHLCV Proxy';
+      badgeEl.className = 'badge neutral';
+      footEl.textContent = 'Click L1 Setup for Finnhub / Alpaca / Polygon';
+      return;
+    }
+
+    const ofiPct = Math.round((s.ofi || 0) * 100);
+    valEl.textContent = s.connected ? `${ofiPct >= 0 ? '+' : ''}${ofiPct}% OFI` : s.statusText;
+    badgeEl.textContent = s.statusText;
+    badgeEl.className = `badge ${s.connected ? (ofiPct > 15 ? 'up' : ofiPct < -15 ? 'down' : 'info') : 'warn'}`;
+    if (s.bid > 0 && s.ask > 0) {
+      footEl.textContent = `Bid $${s.bid.toFixed(2)}×${s.bidSize} / Ask $${s.ask.toFixed(2)}×${s.askSize} · ${s.spreadBps?.toFixed(1) ?? '—'}bps`;
+    } else if (s.lastTradePrice > 0) {
+      footEl.textContent = `Last $${s.lastTradePrice.toFixed(2)} · ${s.tradeCount60s} trades / 60s`;
+    } else {
+      footEl.textContent = `${s.provider.toUpperCase()} connected · awaiting live ticks`;
+    }
+  }
+
+  persistLearningStateAsync() {
+    const sym = this.activeTicker;
+    const hedgeWeights = this.weighter.exportState();
+    const conformalState = this.calibrator.exportState();
+    const sessionsCount = (this.persistedState?.sessionsCount || 0) + 1;
+    const scoredNow = this.predictions.filter((p) => p.outcome && (p.model === 'Ensemble' || p.model === 'LLM'));
+
+    Promise.all([
+      saveTickerPersistedState(sym, { hedgeWeights, conformalState, sessionsCount }),
+      saveScoredCalls(sym, scoredNow),
+    ])
+      .then(async () => {
+        if (this.activeTicker !== sym) return;
+        this.persistedHistory = await loadScoredHistory(sym, 300);
+        const dbBadge = document.getElementById('dbMemoryBadge');
+        if (dbBadge) {
+          dbBadge.textContent = `DB · ${this.persistedHistory.length} calls`;
+          dbBadge.className = `badge ${this.persistedHistory.length > 0 ? 'info' : 'neutral'}`;
+        }
+      })
+      .catch(() => {});
+  }
+
+  renderEdgeDiagnostics(latestState) {
+    // 1. Options IV & Dealer GEX card
+    const opt = this.optionsData;
+    const optIvEl = document.getElementById('optIvVal');
+    const optGexEl = document.getElementById('optGexBadge');
+    const optMoveEl = document.getElementById('optExpMoveBadge');
+    const optFootEl = document.getElementById('optFootText');
+    if (optIvEl && optGexEl && optMoveEl && optFootEl) {
+      if (opt?.available) {
+        const annVol = latestState ? latestState.predStd * Math.sqrt(252 * 78) * 100 : null;
+        const vrp = opt.atmIvPct != null && annVol != null ? opt.atmIvPct - annVol : opt.vrpPct;
+        optIvEl.textContent = opt.atmIvPct != null ? `${opt.atmIvPct.toFixed(1)}% IV` : 'Active';
+        const gexCls = opt.gexRegime === 'PINNING' ? 'up' : opt.gexRegime === 'AMPLIFYING' ? 'down' : 'neutral';
+        optGexEl.textContent = `${opt.gexRegime} (${opt.netGexM >= 0 ? '+' : ''}${opt.netGexM.toFixed(1)}M)`;
+        optGexEl.className = `badge ${gexCls}`;
+        optMoveEl.textContent = opt.expectedMovePct != null
+          ? `±${opt.expectedMovePct.toFixed(1)}% (${opt.expDateStr})`
+          : opt.expDateStr;
+        optMoveEl.className = 'badge info';
+        const pcStr = opt.pcVolRatio != null ? `P/C ${opt.pcVolRatio.toFixed(2)}` : 'P/C —';
+        const vrpStr = vrp != null ? `VRP ${vrp >= 0 ? '+' : ''}${vrp.toFixed(0)}%` : '';
+        const wallsStr = opt.maxPain ? `MaxPain $${opt.maxPain}` : '';
+        optFootEl.textContent = [pcStr, vrpStr, wallsStr, opt.callWall ? `CW $${opt.callWall}` : ''].filter(Boolean).join(' · ');
+      } else {
+        optIvEl.textContent = 'Unavailable';
+        optGexEl.textContent = 'Neutral';
+        optGexEl.className = 'badge neutral';
+        optMoveEl.textContent = 'No Chain';
+        optMoveEl.className = 'badge neutral';
+        optFootEl.textContent = 'Live Yahoo options chain requires local server.py';
+      }
+    }
+
+    // 2. TOD Seasonality & 1m Microstructure card
+    const tod = this.todProfile.latest;
+    const m1 = this.lastMicro1m;
+    const todPhaseEl = document.getElementById('todPhaseBadge');
+    const microValEl = document.getElementById('micro1mVal');
+    const todVolEl = document.getElementById('todRelVolBadge');
+    const microFootEl = document.getElementById('microFootText');
+    if (todPhaseEl && microValEl && todVolEl && microFootEl) {
+      todPhaseEl.textContent = `${tod.phase} · ${tod.slotKey} ET`;
+      todPhaseEl.className = `badge ${tod.phase === 'OPEN' || tod.phase === 'CLOSE' ? 'warn' : tod.phase === 'MIDDAY' ? 'info' : 'neutral'}`;
+      todVolEl.textContent = `TOD ${tod.relVolTod.toFixed(2)}×`;
+      todVolEl.className = `badge ${tod.relVolTod >= 1.4 ? 'warn' : 'neutral'}`;
+      if (m1?.ready) {
+        const mfPct = Math.round(m1.microFlow * 100);
+        microValEl.textContent = `1m ${mfPct >= 0 ? '+' : ''}${mfPct}%`;
+        microFootEl.textContent = `1m VWAP ${m1.vwapSlopePct >= 0 ? '+' : ''}${m1.vwapSlopePct.toFixed(3)}% · Accel ${m1.volAccel.toFixed(2)}× · Exh ${Math.round(m1.exhaustion * 100)}%`;
+      } else {
+        microValEl.textContent = `${tod.phase}`;
+        microFootEl.textContent = `Mom ×${tod.momentumMult.toFixed(2)} · Rev ×${tod.reversionMult.toFixed(2)} · 1m feed standby`;
+      }
+    }
+
+    // 3. 2-Factor Beta & ^VIX Regime card
+    const ca = this.crossAsset.getTelemetry();
+    const vixEl = document.getElementById('vixRegimeBadge');
+    const betaValEl = document.getElementById('twoFactorBetaVal');
+    const secBadgeEl = document.getElementById('sectorBetaBadge');
+    const factorFootEl = document.getElementById('twoFactorFootText');
+    if (vixEl && betaValEl && secBadgeEl && factorFootEl) {
+      if (ca.vixLevel) {
+        vixEl.textContent = `VIX ${ca.vixLevel.toFixed(1)} · ${ca.vixRegime}`;
+        vixEl.className = `badge ${ca.vixRegime === 'CALM' ? 'up' : ca.vixRegime === 'NORMAL' ? 'neutral' : ca.vixRegime === 'ELEVATED' ? 'warn' : 'down'}`;
+      } else {
+        vixEl.textContent = 'VIX —';
+        vixEl.className = 'badge neutral';
+      }
+      betaValEl.textContent = ca.ready ? `${this.benchSymbol} β ${ca.beta.toFixed(2)}` : 'Warming up';
+      secBadgeEl.textContent = ca.hasSector ? `${this.sectorSymbol} β ${ca.sectorBeta.toFixed(2)}` : `1F (${this.benchSymbol})`;
+      secBadgeEl.className = `badge ${ca.hasSector ? 'info' : 'neutral'}`;
+      factorFootEl.textContent = ca.ready
+        ? `2F Spread Z ${ca.spreadZ >= 0 ? '+' : ''}${ca.spreadZ.toFixed(2)}σ · Lead-Lag ${ca.leadLag.toFixed(2)}`
+        : 'Accumulating aligned market + sector bars…';
+    }
+
+    // 4. Adaptive Conformal Calibration (ACI) & IndexedDB Memory card
+    const conf = this.calibrator.getSummary();
+    const covEl = document.getElementById('conformalCovVal');
+    const dbEl = document.getElementById('dbMemoryBadge');
+    const confFootEl = document.getElementById('conformalFootText');
+    if (covEl && dbEl && confFootEl) {
+      covEl.textContent = `${conf.empiricalCoveragePct.toFixed(0)}% cov`;
+      dbEl.textContent = `DB · ${this.persistedHistory.length} calls`;
+      dbEl.className = `badge ${this.persistedHistory.length > 0 ? 'info' : 'neutral'}`;
+      confFootEl.textContent = `P10–90 ${conf.avgQuantileScale.toFixed(2)}× · Prob Temp ${conf.avgTemperature.toFixed(2)} (${conf.samples} scored)`;
+    }
+
+    // 5. L1 Order Book card
+    this.updateOfiCardUI();
   }
 }
 

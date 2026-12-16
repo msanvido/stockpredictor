@@ -154,6 +154,13 @@ export function buildForecastPrompt(ctx) {
     dividendInfo = null,
     events = [],
     eventPulse = null,
+    options = null,
+    tod = null,
+    micro1m = null,
+    conformal = null,
+    liveOfi = null,
+    llmTrackRecord = null,
+    debateNotes = null,
   } = ctx;
 
   const barLines = recentBars.slice(-18).map((b, idx, arr) => {
@@ -191,10 +198,46 @@ export function buildForecastPrompt(ctx) {
     ? `Dividend: ${dividendInfo.annualized}/yr (${dividendInfo.yieldPct || 'n/a'} yield), Ex-Div ${dividendInfo.exDividendDate || 'n/a'}`
     : 'Dividend: None';
 
+  const optionsBlock = options?.available
+    ? `- Options Chain (${options.expDateStr}, ${options.dteDays}d DTE): ATM IV=${options.atmIvPct?.toFixed(1) ?? 'n/a'}% (VRP=${options.vrpPct != null ? `${options.vrpPct >= 0 ? '+' : ''}${options.vrpPct.toFixed(1)}%` : 'n/a'}), Straddle ExpMove=±$${options.expectedMoveDollar?.toFixed(2) ?? 'n/a'} (±${options.expectedMovePct?.toFixed(2) ?? 'n/a'}%), P/C Vol=${options.pcVolRatio?.toFixed(2) ?? 'n/a'}, P/C OI=${options.pcOiRatio?.toFixed(2) ?? 'n/a'}, Skew=${options.skewPct != null ? `${options.skewPct >= 0 ? '+' : ''}${options.skewPct.toFixed(1)}%` : 'n/a'}, Net GEX=${options.netGexM >= 0 ? '+' : ''}${options.netGexM.toFixed(1)}M (${options.gexRegime}), CallWall=$${options.callWall ?? 'n/a'}, PutWall=$${options.putWall ?? 'n/a'}, MaxPain=$${options.maxPain ?? 'n/a'}`
+    : '- Options Chain: Unavailable';
+
+  const microBlock = micro1m?.ready
+    ? `- 1m Microstructure (${micro1m.count}m): 1mVWAP=$${micro1m.vwap1m.toFixed(2)} (slope ${micro1m.vwapSlopePct >= 0 ? '+' : ''}${micro1m.vwapSlopePct.toFixed(3)}%), 1mVolAccel=${micro1m.volAccel.toFixed(2)}x, MicroFlow=${(micro1m.microFlow * 100).toFixed(0)}%, Exhaustion=${(micro1m.exhaustion * 100).toFixed(0)}%`
+    : '- 1m Microstructure: Not loaded';
+
+  const todBlock = tod
+    ? `- Intraday Seasonality (ET ${tod.slotKey}): Phase=${tod.phase}, TOD-RelVol=${tod.relVolTod.toFixed(2)}x, TOD-VolRatio=${tod.volRatioTod.toFixed(2)}x`
+    : '- Intraday Seasonality: n/a';
+
+  const ofiBlock = liveOfi?.connected
+    ? `- Live L1 Order Book (${liveOfi.provider.toUpperCase()}): Bid=${liveOfi.bid ?? 'n/a'}x${liveOfi.bidSize} / Ask=${liveOfi.ask ?? 'n/a'}x${liveOfi.askSize}, Spread=${liveOfi.spreadBps != null ? `${liveOfi.spreadBps.toFixed(1)}bps` : 'n/a'}, Live OFI=${(liveOfi.ofi * 100).toFixed(0)}% (${liveOfi.tradeCount60s} trades/60s)`
+    : '- Live L1 Order Book: Disconnected (using OHLCV proxy)';
+
+  const conformalBlock = conformal
+    ? `- Adaptive Conformal Calibration: Empirical 80% Coverage=${conformal.empiricalCoveragePct.toFixed(0)}% (${conformal.samples} scored), QuantileScale=${conformal.avgQuantileScale.toFixed(2)}x, ProbTemp=${conformal.avgTemperature.toFixed(2)}`
+    : '';
+
+  let feedbackSection = '';
+  if (llmTrackRecord && llmTrackRecord.total >= 1) {
+    const recLines = (llmTrackRecord.recent || []).slice(0, 5).map(
+      (r) => `  • ${r.horizonKey} ${r.predDir} (P(UP)=${Math.round((r.probUp ?? 0.5) * 100)}%): Entry=$${r.originPrice.toFixed(2)} -> Pred=$${r.predPrice.toFixed(2)} vs Actual=$${r.actualPrice.toFixed(2)} (${r.outcomeType}, edge ${r.directionalEdgePct >= 0 ? '+' : ''}${r.directionalEdgePct.toFixed(2)}%)`
+    );
+    const calNote = llmTrackRecord.calibrationBiasPct != null
+      ? `Confidence Bias=${llmTrackRecord.calibrationBiasPct >= 0 ? '+' : ''}${llmTrackRecord.calibrationBiasPct.toFixed(1)}% (${llmTrackRecord.calibrationBiasPct > 8 ? 'OVERCONFIDENT — soften P(UP) toward 50%' : llmTrackRecord.calibrationBiasPct < -8 ? 'UNDERCONFIDENT' : 'well-calibrated'})`
+      : '';
+    feedbackSection = `\n=== YOUR RECENT SCORED TRACK RECORD ON ${symbol} (SELF-CALIBRATION) ===\nScored Calls: ${llmTrackRecord.total}, Hit Rate: ${llmTrackRecord.hitRatePct.toFixed(1)}%, Mean Dir Edge: ${llmTrackRecord.meanEdgePct >= 0 ? '+' : ''}${llmTrackRecord.meanEdgePct.toFixed(3)}%${calNote ? `, ${calNote}` : ''}\n${recLines.join('\n')}\nAdjust your P(UP) calibration and band widths based on any repeated error pattern above.\n`;
+  }
+
+  const debateSection = debateNotes
+    ? `\n=== ADVERSARIAL BULL vs. BEAR DEBATE SYNTHESIS ===\nBULL CASE: ${debateNotes.bullCase}\nBEAR CASE: ${debateNotes.bearCase}\nDISCONFIRMING KEY CHECK: ${debateNotes.keyCheck}\nWeigh BOTH cases objectively before assigning probabilities.\n`
+    : '';
+
   const systemPrompt = [
     'You are an institutional quantitative & catalyst-driven equity forecaster.',
-    'Analyze the point-in-time market microstructure, quantitative regime telemetry, and recent news/earnings catalysts provided.',
+    'Analyze the point-in-time market microstructure, 1m order flow, options-implied IV/GEX pinning, 2-factor market/sector/VIX regime, time-of-day seasonality, and recent news/earnings catalysts provided.',
     'Explicitly assess what is ALREADY PRICED IN versus remaining catalyst impact, and state whether you agree or take a calibrated CONTRARIAN stance against the quantitative ensemble.',
+    'If a prior scored track record is provided, actively self-calibrate your P(UP) confidence and P10-P90 width to eliminate past overconfidence or bias.',
     'Be realistic and calibrated on intraday 1m-to-60m price magnitudes — do not predict extreme multi-percent moves over 1-5 minutes unless an active breaking catalyst justifies it.',
     'Return ONLY valid JSON matching the exact schema requested. No markdown fences, no commentary outside JSON.',
   ].join(' ');
@@ -206,12 +249,17 @@ Current Price: $${currentPrice.toFixed(2)}
 === RECENT 5-MIN BARS (NEWEST LAST) ===
 ${barLines.join('\n') || 'None'}
 
-=== QUANTITATIVE REGIME & MICROSTRUCTURE ===
+=== QUANTITATIVE REGIME, OPTIONS & MICROSTRUCTURE ===
 - BOCPD: RunLen=${telemetry.runLen ?? 'n/a'} bars, P(changepoint)=${telemetry.cpProbPct ?? 'n/a'}%, PredVol=${telemetry.annVolPct ?? 'n/a'}% ann.
 - Order Flow: RelVol=${telemetry.relVol ?? 'n/a'}x, CMF=${telemetry.cmfPct ?? 'n/a'}%, VWAP=$${telemetry.vwap ?? 'n/a'} (${telemetry.vwapDistPct ?? 'n/a'}%), Pressure=${telemetry.pressure ?? 'n/a'}
+${todBlock}
+${microBlock}
+${ofiBlock}
+${optionsBlock}
 - OU-GARCH: Half-Life=${telemetry.ouHalfLife ?? 'n/a'}, Lag1-rho=${telemetry.rho1 ?? 'n/a'}
 - 2-State Gaussian HMM: ${telemetry.hmmRegime ?? 'n/a'} (P(Bull)=${telemetry.hmmBullPct ?? 'n/a'}%)
-- Benchmark Beta (${telemetry.benchSymbol || 'QQQ'}): beta=${telemetry.beta ?? 'n/a'}, Spread Z=${telemetry.spreadZ ?? 'n/a'}
+- 2-Factor Beta (${telemetry.benchSymbol || 'QQQ'} + ${telemetry.sectorSymbol || 'XLK'} + ^VIX): MktBeta=${telemetry.beta ?? 'n/a'}, SectorBeta=${telemetry.sectorBeta ?? 'n/a'}, VIX=${telemetry.vixLevel ?? 'n/a'} (${telemetry.vixRegime || 'NORMAL'}), 2F Spread Z=${telemetry.spreadZ ?? 'n/a'}
+${conformalBlock}
 - Past-Window Quant Winner: ${windowWinner || 'n/a'}
 - Quant Ensemble Forecasts:
 ${quantLines.join('\n') || 'None'}
@@ -222,7 +270,7 @@ ${divLine}
 Active Event Pulse: intensity=${eventPulse?.intensity?.toFixed(2) ?? '0.00'}, pricedInAdjSent=${eventPulse?.sentiment?.toFixed(2) ?? '0.00'}, pricedInRatio=${Math.round((eventPulse?.pricedInRatio || 0) * 100)}%
 Recent Headlines & Analyst Actions:
 ${eventLines.join('\n') || '- No recent headlines'}
-
+${feedbackSection}${debateSection}
 === REQUIRED OUTPUT JSON SCHEMA ===
 {
   "bias": "LONG" | "SHORT" | "HOLD",
@@ -354,125 +402,164 @@ export function normalizeLlmForecast(rawObj, currentPrice, horizonSpecs) {
 }
 
 /**
- * Execute an on-demand LLM forecast call directly from the browser.
+ * Low-level single provider call returning { rawText, usage }.
  */
-export async function requestLlmForecast(config, promptContext, horizonSpecs, timeoutMs = 45000) {
+async function callProviderRaw(config, systemPrompt, userPrompt, signal) {
+  const providerSpec = LLM_PROVIDERS[config.provider];
+  const baseUrl = (config.baseUrl || providerSpec.defaultBaseUrl).replace(/\/+$/, '');
+  const model = config.model.trim();
+  const apiKey = config.apiKey.trim();
+
+  let rawText = '';
+  let usage = null;
+
+  if (config.provider === 'gemini') {
+    const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: {
+          temperature: config.temperature ?? 0.2,
+          responseMimeType: 'application/json',
+        },
+      }),
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(json?.error?.message || `Gemini HTTP ${resp.status}`);
+    rawText = (json?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n');
+    if (json?.usageMetadata) {
+      usage = {
+        inputTokens: json.usageMetadata.promptTokenCount ?? null,
+        outputTokens: json.usageMetadata.candidatesTokenCount ?? null,
+      };
+    }
+  } else if (config.provider === 'anthropic') {
+    const url = `${baseUrl}/messages`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      signal,
+      body: JSON.stringify({
+        model,
+        max_tokens: 1200,
+        temperature: config.temperature ?? 0.2,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt }],
+      }),
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(json?.error?.message || `Anthropic HTTP ${resp.status}`);
+    rawText = (json?.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+    if (json?.usage) {
+      usage = {
+        inputTokens: json.usage.input_tokens ?? null,
+        outputTokens: json.usage.output_tokens ?? null,
+      };
+    }
+  } else {
+    const url = `${baseUrl}/chat/completions`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    if (config.provider === 'openrouter') {
+      headers['HTTP-Referer'] = typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
+      headers['X-Title'] = 'BOCPD Intraday Predictor';
+    }
+    const isOpenAiReasoning = config.provider === 'openai' && /^o[134]/i.test(model);
+    const body = {
+      model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    };
+    // OpenAI o1/o3/o4 reasoning models reject custom temperature
+    if (!isOpenAiReasoning) {
+      body.temperature = config.temperature ?? 0.2;
+    }
+    if ((config.provider === 'openai' || config.provider === 'openrouter') && !isOpenAiReasoning) {
+      body.response_format = { type: 'json_object' };
+    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      signal,
+      body: JSON.stringify(body),
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(json?.error?.message || `Provider HTTP ${resp.status}`);
+    rawText = json?.choices?.[0]?.message?.content || '';
+    if (json?.usage) {
+      usage = {
+        inputTokens: json.usage.prompt_tokens ?? null,
+        outputTokens: json.usage.completion_tokens ?? null,
+      };
+    }
+  }
+
+  return { rawText, usage };
+}
+
+/**
+ * Execute an on-demand LLM forecast call directly from the browser.
+ * Optional `opts.debateMode = true` runs a 2-step adversarial Bull-vs-Bear debate
+ * before synthesizing the final calibrated quantile forecast.
+ */
+export async function requestLlmForecast(config, promptContext, horizonSpecs, opts = {}) {
+  const timeoutMs = typeof opts === 'number' ? opts : opts?.timeoutMs || 55000;
+  const debateMode = Boolean(typeof opts === 'object' && opts?.debateMode);
+
   if (!isLlmConfigured(config)) {
     throw new Error('LLM provider/API key is not configured. Open LLM Setup first.');
   }
 
   const providerSpec = LLM_PROVIDERS[config.provider];
-  const baseUrl = (config.baseUrl || providerSpec.defaultBaseUrl).replace(/\/+$/, '');
   const model = config.model.trim();
-  const apiKey = config.apiKey.trim();
-  const { systemPrompt, userPrompt } = buildForecastPrompt(promptContext);
-
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const t0 = performance.now();
 
   try {
-    let rawText = '';
-    let usage = null;
+    let debateNotes = null;
+    let totalInTok = 0;
+    let totalOutTok = 0;
 
-    if (config.provider === 'gemini') {
-      const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: ctrl.signal,
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: {
-            temperature: config.temperature ?? 0.2,
-            responseMimeType: 'application/json',
-          },
-        }),
-      });
-      const json = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        throw new Error(json?.error?.message || `Gemini HTTP ${resp.status}`);
-      }
-      rawText = (json?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n');
-      if (json?.usageMetadata) {
-        usage = {
-          inputTokens: json.usageMetadata.promptTokenCount ?? null,
-          outputTokens: json.usageMetadata.candidatesTokenCount ?? null,
+    if (debateMode) {
+      const basePrompt = buildForecastPrompt(promptContext);
+      const debateSys =
+        'You are running a rapid institutional Investment Committee Bull-vs-Bear adversarial debate. Return ONLY JSON: {"bullCase":"2 concise sentences","bearCase":"2 concise sentences","keyCheck":"1 sentence on what single metric breaks the tie"}.';
+      const debateRes = await callProviderRaw(config, debateSys, basePrompt.userPrompt, ctrl.signal);
+      if (debateRes.usage?.inputTokens) totalInTok += debateRes.usage.inputTokens;
+      if (debateRes.usage?.outputTokens) totalOutTok += debateRes.usage.outputTokens;
+      try {
+        const dObj = extractJsonObject(debateRes.rawText);
+        debateNotes = {
+          bullCase: String(dObj.bullCase || '').trim(),
+          bearCase: String(dObj.bearCase || '').trim(),
+          keyCheck: String(dObj.keyCheck || '').trim(),
         };
-      }
-    } else if (config.provider === 'anthropic') {
-      const url = `${baseUrl}/messages`;
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true',
-        },
-        signal: ctrl.signal,
-        body: JSON.stringify({
-          model,
-          max_tokens: 1024,
-          temperature: config.temperature ?? 0.2,
-          system: systemPrompt,
-          messages: [{ role: 'user', content: userPrompt }],
-        }),
-      });
-      const json = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        throw new Error(json?.error?.message || `Anthropic HTTP ${resp.status}`);
-      }
-      rawText = (json?.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
-      if (json?.usage) {
-        usage = {
-          inputTokens: json.usage.input_tokens ?? null,
-          outputTokens: json.usage.output_tokens ?? null,
-        };
-      }
-    } else {
-      // OpenAI, OpenRouter, and Custom/Local OpenAI-compatible endpoints
-      const url = `${baseUrl}/chat/completions`;
-      const headers = { 'Content-Type': 'application/json' };
-      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      if (config.provider === 'openrouter') {
-        headers['HTTP-Referer'] = typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
-        headers['X-Title'] = 'BOCPD Intraday Predictor';
-      }
-      const body = {
-        model,
-        temperature: config.temperature ?? 0.2,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      };
-      // Request JSON object mode for OpenAI / OpenRouter (skip on o1/o3/o4 reasoning models if needed)
-      if ((config.provider === 'openai' || config.provider === 'openrouter') && !/^o[134]/i.test(model)) {
-        body.response_format = { type: 'json_object' };
-      }
-
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers,
-        signal: ctrl.signal,
-        body: JSON.stringify(body),
-      });
-      const json = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        throw new Error(json?.error?.message || `Provider HTTP ${resp.status}`);
-      }
-      rawText = json?.choices?.[0]?.message?.content || '';
-      if (json?.usage) {
-        usage = {
-          inputTokens: json.usage.prompt_tokens ?? null,
-          outputTokens: json.usage.completion_tokens ?? null,
-        };
+      } catch {
+        debateNotes = null;
       }
     }
 
-    const parsed = extractJsonObject(rawText);
+    const { systemPrompt, userPrompt } = buildForecastPrompt({
+      ...promptContext,
+      debateNotes,
+    });
+    const finalRes = await callProviderRaw(config, systemPrompt, userPrompt, ctrl.signal);
+    if (finalRes.usage?.inputTokens) totalInTok += finalRes.usage.inputTokens;
+    if (finalRes.usage?.outputTokens) totalOutTok += finalRes.usage.outputTokens;
+
+    const parsed = extractJsonObject(finalRes.rawText);
     const normalized = normalizeLlmForecast(parsed, promptContext.currentPrice, horizonSpecs);
     const latencyMs = Math.round(performance.now() - t0);
 
@@ -484,8 +571,11 @@ export async function requestLlmForecast(config, promptContext, horizonSpecs, ti
       provider: config.provider,
       providerLabel: providerSpec.label,
       model,
+      debateMode,
+      debateNotes,
+      promptUsed: { systemPrompt, userPrompt },
       latencyMs,
-      usage,
+      usage: totalInTok > 0 ? { inputTokens: totalInTok, outputTokens: totalOutTok || null } : finalRes.usage,
     };
   } finally {
     clearTimeout(timer);

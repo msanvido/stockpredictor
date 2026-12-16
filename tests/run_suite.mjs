@@ -34,6 +34,13 @@ import {
   extractJsonObject,
   normalizeLlmForecast,
 } from '../src/llm.js';
+import {
+  TimeOfDayProfile,
+  extractMicrostructure1m,
+  AdaptiveConformalCalibrator,
+} from '../src/calibration.js';
+import { analyzeOptionsChain } from '../src/options.js';
+import { LiveOrderBookClient } from '../src/orderbook.js';
 
 const URL = process.argv[2] || 'http://localhost:8080/';
 let passed = 0;
@@ -218,6 +225,143 @@ async function runUnitTests() {
       normLlm.forecastMap['15m'].p50 <= normLlm.forecastMap['15m'].p90,
     'LLM fenced JSON parser & quantile normalizer produce valid bounded forecasts'
   );
+
+  // 6. Time-of-Day Seasonality Profile (strictly causal across prior days + session phases)
+  const todProf = new TimeOfDayProfile();
+  // Day 1 at 09:35 ET (14:35 UTC in winter) with 500k vol
+  const d1Open = Date.UTC(2026, 11, 14, 14, 35, 0);
+  const d2Open = Date.UTC(2026, 11, 15, 14, 35, 0);
+  const d2Mid = Date.UTC(2026, 11, 15, 17, 30, 0); // 12:30 ET
+  todProf.update({ time: d1Open, volume: 500000 }, 0.004);
+  const openRes = todProf.update({ time: d2Open, volume: 1000000 }, 0.008);
+  const midRes = todProf.update({ time: d2Mid, volume: 100000 }, 0.001);
+  assert(
+    openRes.phase === 'OPEN' &&
+      Math.abs(openRes.relVolTod - 2.0) < 0.05 &&
+      midRes.phase === 'MIDDAY' &&
+      openRes.momentumMult > midRes.momentumMult &&
+      midRes.reversionMult > openRes.reversionMult,
+    'TOD Profile normalizes volume vs prior days and distinguishes OPEN vs MIDDAY regimes',
+    `OPEN relVol=${openRes.relVolTod.toFixed(2)}x, MIDDAY revMult=${midRes.reversionMult}`
+  );
+
+  // 7. Strictly Causal 1-Minute Microstructure Extractor (ignores future 1m bars!)
+  const m1Bars = [];
+  let mPx = 100;
+  for (let i = 0; i < 20; i++) {
+    const prev = mPx;
+    mPx *= 1 + (i < 15 ? 0.0005 : -0.05); // huge crash AFTER i=14!
+    m1Bars.push({
+      time: t0 + i * 60_000,
+      open: prev,
+      high: Math.max(prev, mPx) * 1.0003,
+      low: Math.min(prev, mPx) * 0.9997,
+      close: mPx,
+      volume: 10000 + i * 1000,
+    });
+  }
+  const m1BeforeCrash = extractMicrostructure1m(m1Bars, t0 + 14 * 60_000);
+  assert(
+    m1BeforeCrash.ready && m1BeforeCrash.microFlow > 0.2 && m1BeforeCrash.vwapSlopePct > 0,
+    '1m Microstructure is strictly causal (zero lookahead into future bars)',
+    `microFlow=${(m1BeforeCrash.microFlow * 100).toFixed(0)}%, vwapSlope=+${m1BeforeCrash.vwapSlopePct.toFixed(3)}%`
+  );
+
+  // 8. Adaptive Conformal Calibrator (widens P10-P90 on miscoverage + persists state)
+  const cal = new AdaptiveConformalCalibrator(['15m']);
+  for (let i = 0; i < 12; i++) {
+    cal.observe('15m', { originPrice: 100, actualPrice: 103, p10Price: 99, p90Price: 101, probUp: 0.90 });
+  }
+  const calWide = cal.getSummary();
+  const calClone = new AdaptiveConformalCalibrator(['15m']);
+  calClone.importState(cal.exportState());
+  assert(
+    calWide.avgQuantileScale > 1.15 && Math.abs(calClone.getSummary().avgQuantileScale - calWide.avgQuantileScale) < 1e-6,
+    'Adaptive Conformal Inference widens intervals on miscoverage & round-trips state',
+    `scale=${calWide.avgQuantileScale.toFixed(2)}x`
+  );
+
+  // 9. Options Chain IV, Expected Move, Max Pain & Dealer GEX Analyzer
+  const mockChain = {
+    available: true,
+    symbol: 'TSLA',
+    spot: 360,
+    expirationDate: Math.floor(Date.now() / 1000) + 4 * 86400,
+    calls: [
+      { strike: 350, bid: 13.5, ask: 14.0, vol: 4000, oi: 12000, iv: 0.54 },
+      { strike: 360, bid: 8.2, ask: 8.6, vol: 9000, oi: 25000, iv: 0.52 },
+      { strike: 375, bid: 3.0, ask: 3.2, vol: 6000, oi: 30000, iv: 0.50 },
+    ],
+    puts: [
+      { strike: 345, bid: 2.8, ask: 3.0, vol: 3000, oi: 8000, iv: 0.59 },
+      { strike: 360, bid: 7.9, ask: 8.3, vol: 5000, oi: 7000, iv: 0.53 },
+      { strike: 370, bid: 13.0, ask: 13.4, vol: 1000, oi: 2000, iv: 0.51 },
+    ],
+  };
+  const optAn = analyzeOptionsChain(mockChain, 360, 40);
+  assert(
+    optAn.available &&
+      optAn.atmIvPct > 50 &&
+      optAn.gexRegime === 'PINNING' &&
+      optAn.netGexM > 0 &&
+      optAn.callWall === 375 &&
+      optAn.expectedMovePct > 3,
+    'Options analyzer computes ATM IV, straddle Expected Move, Call Wall & Positive GEX pinning',
+    `IV=${optAn.atmIvPct.toFixed(1)}%, GEX=+${optAn.netGexM.toFixed(1)}M (${optAn.gexRegime}), Move=±${optAn.expectedMovePct.toFixed(1)}%`
+  );
+
+  // 10. 2-Factor Market + Sector Beta + VIX Regime Model
+  const ca2f = new CrossAssetModel();
+  let sp2 = 100, mp2 = 100, sec2 = 100;
+  for (let i = 0; i < 40; i++) {
+    const mr = 0.002 * Math.sin(i * 0.5);
+    const sr = 0.003 * Math.cos(i * 0.7);
+    const rr = 1.2 * mr + 0.8 * sr + 0.0001 * (i % 2 ? 1 : -1);
+    mp2 *= Math.exp(mr);
+    sec2 *= Math.exp(sr);
+    sp2 *= Math.exp(rr);
+    ca2f.update(sp2, mp2, i > 0 ? rr : null, i > 0 ? mr : null, sec2, i > 0 ? sr : null, 29.5, 0.02);
+  }
+  const ca2Tel = ca2f.getTelemetry();
+  assert(
+    ca2Tel.ready && ca2Tel.hasSector && ca2Tel.beta > 0.8 && ca2Tel.sectorBeta > 0.4 && ca2Tel.vixRegime === 'ELEVATED',
+    '2-Factor CrossAssetModel estimates Market + Sector betas and ^VIX regime',
+    `mktβ=${ca2Tel.beta.toFixed(2)}, secβ=${ca2Tel.sectorBeta.toFixed(2)}, VIX=${ca2Tel.vixLevel} (${ca2Tel.vixRegime})`
+  );
+
+  // 11. Live Level-1 Order Book OFI Client (Quote Imbalance + Lee-Ready Trade OFI)
+  const ob = new LiveOrderBookClient();
+  ob.ingestQuote({ bid: 360.00, ask: 360.10, bidSize: 900, askSize: 100 });
+  ob.ingestTrade({ price: 360.10, size: 500 });
+  ob.ingestTrade({ price: 360.10, size: 300 });
+  const obSnap = ob.getSnapshot();
+  assert(
+    obSnap.ofi > 0.4 && obSnap.spreadBps > 2 && obSnap.spreadBps < 3.5,
+    'Live L1 OrderBookClient computes positive OFI & bid-ask spread in bps',
+    `OFI=+${(obSnap.ofi * 100).toFixed(0)}%, spread=${obSnap.spreadBps.toFixed(2)}bps`
+  );
+
+  // 12. LLM Prompt includes Self-Calibration Track Record, Options GEX & Debate notes
+  const { userPrompt: richPrompt } = buildForecastPrompt({
+    symbol: 'TSLA',
+    companyName: 'Tesla, Inc.',
+    currentPrice: 360,
+    timestampIso: new Date().toISOString(),
+    recentBars: bars.slice(-5),
+    options: optAn,
+    tod: openRes,
+    micro1m: m1BeforeCrash,
+    conformal: calWide,
+    llmTrackRecord: { total: 4, hits: 2, hitRatePct: 50, meanEdgePct: -0.05, calibrationBiasPct: 18.5, recent: [] },
+    debateNotes: { bullCase: 'Strong breakout', bearCase: 'Overbought VWAP', keyCheck: 'Check 1m flow' },
+  });
+  assert(
+    richPrompt.includes('Options Chain') &&
+      richPrompt.includes('SELF-CALIBRATION') &&
+      richPrompt.includes('OVERCONFIDENT') &&
+      richPrompt.includes('BULL vs. BEAR DEBATE'),
+    'Enriched LLM prompt embeds Options GEX, Self-Calibration feedback & Bull-vs-Bear Debate'
+  );
 }
 
 async function runBrowserTests() {
@@ -400,7 +544,7 @@ async function runBrowserTests() {
     })()`);
     await waitReady('ORCL');
     // Wait briefly for ORCL Stat-Arb scan
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 36; i++) {
       const done = await ev(`document.querySelectorAll('#statArbBody .pair-title').length`);
       if (done >= 4) break;
       await sleep(250);
@@ -412,8 +556,8 @@ async function runBrowserTests() {
       statArbPairs: [...document.querySelectorAll('#statArbBody .pair-title')].map(e => e.textContent),
     })`);
     assert(
-      /^Earnings:\s+(TODAY|[A-Z][a-z]{2}\s+\d+)/.test(orcl.earningsHeader),
-      'ORCL displays live upcoming earnings date',
+      /^Earnings:\s+(TODAY|Post-Earnings|[A-Z][a-z]{2}\s+\d+)/.test(orcl.earningsHeader),
+      'ORCL displays live earnings schedule / post-earnings status',
       orcl.earningsHeader
     );
     assert(orcl.earnCard.includes('PEAD'), 'ORCL Earnings card includes 4-quarter PEAD streak');
@@ -543,12 +687,24 @@ async function runBrowserTests() {
       afterReloadLlm.badge
     );
 
-    // Mock fetch to OpenAI chat/completions in-page and click Ask LLM to verify full on-demand UI + Ledger flow
+    // Mock fetch to OpenAI chat/completions in-page (with Bull vs Bear Debate enabled!) and click Ask LLM
     const llmRunRes = await ev(`(async () => {
       const origFetch = window.fetch;
+      let callNum = 0;
       window.fetch = async (url, opts) => {
         if (String(url).includes('api.openai.com/v1/chat/completions')) {
+          callNum += 1;
           const p = parseFloat((document.getElementById('currentPrice')?.textContent || '200').replace(/[^0-9.]/g, '')) || 200;
+          if (callNum === 1) {
+            return new Response(JSON.stringify({
+              choices: [{ message: { content: JSON.stringify({
+                bullCase: 'Momentum breakout above 1m VWAP with call-heavy flow.',
+                bearCase: 'Positive dealer GEX pinning near call wall caps upside.',
+                keyCheck: 'Watch whether 1m volume acceleration sustains above 1.5x.',
+              }) } }],
+              usage: { prompt_tokens: 700, completion_tokens: 90 },
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
           const mockJson = {
             bias: 'LONG',
             confidence: 0.76,
@@ -574,6 +730,8 @@ async function runBrowserTests() {
         return origFetch(url, opts);
       };
       try {
+        const deb = document.getElementById('llmDebateToggle');
+        if (deb) deb.checked = true;
         document.getElementById('llmRunBtn').click();
         for (let i = 0; i < 30; i++) {
           if (document.querySelector('#llmResultBody .llm-thesis')) break;
@@ -583,7 +741,9 @@ async function runBrowserTests() {
         sel.value = 'LLM';
         sel.dispatchEvent(new Event('change', { bubbles: true }));
         return {
+          callNum,
           thesis: document.querySelector('#llmResultBody .llm-thesis')?.textContent,
+          debateBox: document.querySelector('#llmResultBody .llm-debate-box')?.textContent,
           horizonCards: document.querySelectorAll('#llmResultBody .llm-h-card').length,
           contrarianShown: document.querySelector('#llmResultBody .contrarian-tag')?.textContent,
           llmLedgerRows: document.querySelectorAll('#ledgerBody tr').length,
@@ -593,11 +753,76 @@ async function runBrowserTests() {
       }
     })()`);
     assert(
-      llmRunRes.thesis?.includes('Mocked LLM bullish') &&
+      llmRunRes.callNum === 2 &&
+        llmRunRes.thesis?.includes('Mocked LLM bullish') &&
+        llmRunRes.debateBox?.includes('Bull Case') &&
         llmRunRes.horizonCards === 5 &&
         llmRunRes.llmLedgerRows === 5,
-      'On-demand LLM forecast renders P10/P50/P90 cards, rationale, and logs 5 calls into Ledger',
-      `cards=${llmRunRes.horizonCards}, ledger=${llmRunRes.llmLedgerRows}, ${llmRunRes.contrarianShown || ''}`
+      'On-demand LLM Bull-vs-Bear Debate + forecast renders debate box, 5 quantile cards & logs 5 calls into Ledger',
+      `calls=${llmRunRes.callNum}, cards=${llmRunRes.horizonCards}, ledger=${llmRunRes.llmLedgerRows}, ${llmRunRes.contrarianShown || ''}`
+    );
+
+    // 10. Quant Edge Strip (Options IV/GEX, TOD/1m, 2-Factor VIX, Conformal + IndexedDB, Prompt Viewer, BYOK L1 Setup)
+    await sleep(500);
+    const edgeSnap = await ev(`({
+      optIv: document.getElementById('optIvVal')?.textContent,
+      optGex: document.getElementById('optGexBadge')?.textContent,
+      todPhase: document.getElementById('todPhaseBadge')?.textContent,
+      microVal: document.getElementById('micro1mVal')?.textContent,
+      twoFactor: document.getElementById('twoFactorBetaVal')?.textContent,
+      sectorBeta: document.getElementById('sectorBetaBadge')?.textContent,
+      vix: document.getElementById('vixRegimeBadge')?.textContent,
+      confCov: document.getElementById('conformalCovVal')?.textContent,
+      dbMem: document.getElementById('dbMemoryBadge')?.textContent,
+    })`);
+    assert(
+      edgeSnap.optIv?.includes('IV') &&
+        edgeSnap.todPhase?.includes('ET') &&
+        edgeSnap.twoFactor?.includes('β') &&
+        edgeSnap.vix?.includes('VIX') &&
+        edgeSnap.confCov?.includes('cov') &&
+        /DB · \d+ calls/.test(edgeSnap.dbMem || ''),
+      'All 5 Quant Edge cards render live Options IV/GEX, TOD/1m, 2F Beta/VIX, Conformal ACI & IndexedDB Memory',
+      `${edgeSnap.optIv} | ${edgeSnap.todPhase} | ${edgeSnap.vix} | ${edgeSnap.confCov} | ${edgeSnap.dbMem}`
+    );
+
+    // Prompt Viewer modal previews exact live System + User prompt
+    const promptModalRes = await ev(`(() => {
+      document.getElementById('llmViewPromptBtn').click();
+      const open = document.getElementById('llmPromptDialog')?.open;
+      const usr = document.getElementById('llmPromptUserPre')?.textContent || '';
+      document.getElementById('llmPromptCloseBtn').click();
+      return { open, hasOptions: usr.includes('Options Chain'), has2F: usr.includes('2-Factor Beta'), hasConf: usr.includes('Adaptive Conformal') };
+    })()`);
+    assert(
+      promptModalRes.open && promptModalRes.hasOptions && promptModalRes.has2F && promptModalRes.hasConf,
+      'Live LLM Prompt Viewer displays System + User prompt with Options, 2-Factor & Conformal context'
+    );
+
+    // BYOK L1 Order Book Setup saves to localStorage & clears cleanly
+    const wsSetupRes = await ev(`(() => {
+      document.getElementById('wsSetupBtn').click();
+      const open = document.getElementById('wsSetupDialog')?.open;
+      const prov = document.getElementById('wsProviderSelect');
+      prov.value = 'alpaca';
+      prov.dispatchEvent(new Event('change', { bubbles: true }));
+      const secretVisible = !document.getElementById('wsSecretField')?.hidden;
+      document.getElementById('wsApiKeyInput').value = 'pk-test-key';
+      document.getElementById('wsApiSecretInput').value = 'sk-test-secret';
+      document.getElementById('wsSetupForm').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+      const saved = JSON.parse(localStorage.getItem('bocpd_ws_config_v1') || '{}');
+      document.getElementById('wsSetupBtn').click();
+      document.getElementById('wsClearKeyBtn').click();
+      const cleared = JSON.parse(localStorage.getItem('bocpd_ws_config_v1') || '{}');
+      return { open, secretVisible, savedProvider: saved.provider, savedKey: saved.apiKey, clearedProv: cleared.provider };
+    })()`);
+    assert(
+      wsSetupRes.open &&
+        wsSetupRes.secretVisible &&
+        wsSetupRes.savedProvider === 'alpaca' &&
+        wsSetupRes.savedKey === 'pk-test-key' &&
+        wsSetupRes.clearedProv === 'none',
+      'BYOK L1 Order Book setup saves/clears keys strictly in browser localStorage'
     );
 
     // Clear Saved Key removes key from localStorage cleanly

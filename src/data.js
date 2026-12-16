@@ -163,19 +163,27 @@ export async function fetchIntradayBars(ticker, customProxy = '') {
 function parseOneMinuteBars(json) {
   const result = json?.chart?.result?.[0];
   const ts = result?.timestamp;
-  const closes = result?.indicators?.quote?.[0]?.close;
+  const quote = result?.indicators?.quote?.[0];
+  const closes = quote?.close;
   if (!ts || !closes) return null;
   const out = [];
   for (let i = 0; i < ts.length; i++) {
     const c = closes[i];
     if (c == null || !Number.isFinite(c)) continue;
+    const o = Number.isFinite(quote.open?.[i]) ? quote.open[i] : c;
+    const h = Number.isFinite(quote.high?.[i]) ? quote.high[i] : Math.max(o, c);
+    const l = Number.isFinite(quote.low?.[i]) ? quote.low[i] : Math.min(o, c);
+    const v = Number.isFinite(quote.volume?.[i]) ? quote.volume[i] : 0;
     // Align timestamp to exact minute boundary
     const time = Math.round((ts[i] * 1000) / 60_000) * 60_000;
     const prev = out[out.length - 1];
     if (prev && prev.time === time) {
       prev.close = c;
+      prev.high = Math.max(prev.high, h);
+      prev.low = Math.min(prev.low, l);
+      prev.volume = Math.max(prev.volume, v);
     } else {
-      out.push({ time, close: c });
+      out.push({ time, open: o, high: h, low: l, close: c, volume: v });
     }
   }
   return out.length >= 10 ? out : null;

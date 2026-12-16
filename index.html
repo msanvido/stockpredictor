@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=20261215a" />
+  <link rel="stylesheet" href="styles.css?v=20261215b" />
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
@@ -330,6 +330,12 @@
         </div>
         <div class="llm-panel-actions">
           <span id="llmConfigBadge" class="badge neutral">LLM Not Configured</span>
+          <span id="llmTrackBadge" class="badge neutral" hidden>Track: —</span>
+          <label class="llm-debate-toggle" title="Run a 2-step Bull vs. Bear adversarial debate before final forecast">
+            <input type="checkbox" id="llmDebateToggle" />
+            <span>Bull vs Bear</span>
+          </label>
+          <button type="button" id="llmViewPromptBtn" class="btn ghost">Prompt</button>
           <button type="button" id="llmPanelSetupBtn" class="btn ghost">Setup</button>
           <button type="button" id="llmRunBtn" class="btn llm-btn">✦ Predict with LLM</button>
         </div>
@@ -420,6 +426,74 @@
             <span id="idioEdgeBadge" class="badge neutral">Idio —</span>
           </div>
           <div class="m-foot" id="contrarianFootText">Contrarian vs. consensus &amp; beta-neutral alpha</div>
+        </article>
+      </div>
+    </section>
+
+    <section aria-label="Options GEX, Time-of-Day seasonality, 1m microstructure, 2-factor VIX, Conformal Calibration, and L1 Order Book">
+      <div class="section-heading">
+        <h3>Live Options GEX, Microstructure, Calibration &amp; Memory</h3>
+        <span class="section-sub">Options IV/VRP/GEX · ET Session Seasonality · 1m Flow · 2-Factor Sector &amp; ^VIX · Online Conformal (ACI) · IndexedDB &amp; BYOK L1 OFI</span>
+      </div>
+      <div class="edge-strip">
+        <article class="metric-box quant-box" id="edgeOptionsCard">
+          <div class="m-head">
+            <span class="m-label">Options IV &amp; Dealer GEX</span>
+            <span id="optGexBadge" class="badge neutral">—</span>
+          </div>
+          <div class="m-val-row">
+            <span id="optIvVal" class="m-val sm-val">—</span>
+            <span id="optExpMoveBadge" class="badge neutral">Move —</span>
+          </div>
+          <div class="m-foot" id="optFootText">P/C — · Skew — · Walls/MaxPain —</div>
+        </article>
+
+        <article class="metric-box quant-box" id="edgeMicroCard">
+          <div class="m-head">
+            <span class="m-label">TOD Seasonality &amp; 1m Flow</span>
+            <span id="todPhaseBadge" class="badge neutral">—</span>
+          </div>
+          <div class="m-val-row">
+            <span id="micro1mVal" class="m-val sm-val">—</span>
+            <span id="todRelVolBadge" class="badge neutral">TOD —</span>
+          </div>
+          <div class="m-foot" id="microFootText">1m VWAP slope — · VolAccel — · Exhaustion —</div>
+        </article>
+
+        <article class="metric-box quant-box" id="edgeFactorCard">
+          <div class="m-head">
+            <span class="m-label">2-Factor Beta &amp; ^VIX</span>
+            <span id="vixRegimeBadge" class="badge neutral">VIX —</span>
+          </div>
+          <div class="m-val-row">
+            <span id="twoFactorBetaVal" class="m-val sm-val">—</span>
+            <span id="sectorBetaBadge" class="badge neutral">Sec β —</span>
+          </div>
+          <div class="m-foot" id="twoFactorFootText">Market + Sector neutralization &amp; 2F Spread Z</div>
+        </article>
+
+        <article class="metric-box quant-box" id="edgeConformalCard">
+          <div class="m-head">
+            <span class="m-label">Conformal (ACI) &amp; Memory</span>
+            <button type="button" id="clearDbHistoryBtn" class="mini-link-btn" title="Clear browser IndexedDB learning history for this ticker">Reset DB</button>
+          </div>
+          <div class="m-val-row">
+            <span id="conformalCovVal" class="m-val sm-val">—</span>
+            <span id="dbMemoryBadge" class="badge neutral">DB —</span>
+          </div>
+          <div class="m-foot" id="conformalFootText">P10-90 scale — · Prob temp — · Persisted locally</div>
+        </article>
+
+        <article class="metric-box quant-box" id="edgeOfiCard">
+          <div class="m-head">
+            <span class="m-label">Live L1 Order Book (OFI)</span>
+            <button type="button" id="wsSetupBtn" class="mini-link-btn" title="Configure optional BYOK real-time Finnhub/Alpaca/Polygon WebSocket in browser localStorage">L1 Setup</button>
+          </div>
+          <div class="m-val-row">
+            <span id="ofiVal" class="m-val sm-val">Off</span>
+            <span id="ofiStatusBadge" class="badge neutral">OHLCV Proxy</span>
+          </div>
+          <div class="m-foot" id="ofiFootText">Optional Finnhub / Alpaca / Polygon L1 feed</div>
         </article>
       </div>
     </section>
@@ -671,6 +745,79 @@
     </form>
   </dialog>
 
-  <script type="module" src="src/app.js?v=20261215a"></script>
+  <dialog id="wsSetupDialog" class="llm-dialog" aria-labelledby="wsDialogTitle">
+    <form id="wsSetupForm" class="llm-dialog-form" method="dialog">
+      <div class="llm-dialog-head">
+        <div>
+          <h3 id="wsDialogTitle">Real-Time Level-1 / Order-Book Feed (BYOK)</h3>
+          <p class="panel-sub">Optional direct WebSocket for live Bid/Ask Spread &amp; OFI · Cached only in browser <code>localStorage</code></p>
+        </div>
+        <button type="button" id="wsCloseDialogBtn" class="btn ghost icon-btn" aria-label="Close L1 Setup">×</button>
+      </div>
+
+      <div class="llm-privacy-note">
+        <strong>Browser-only storage:</strong> Keys stay strictly in your browser's <code>localStorage</code> and connect directly over WebSocket to Finnhub, Alpaca IEX, or Polygon.io. Leave set to Disabled to use Yahoo OHLCV with zero extra keys.
+      </div>
+
+      <label class="llm-field">
+        <span>Real-Time L1 Provider</span>
+        <select id="wsProviderSelect">
+          <option value="none">Disabled (Yahoo OHLCV proxy)</option>
+          <option value="finnhub">Finnhub (Free Real-Time Trades WS)</option>
+          <option value="alpaca">Alpaca Markets IEX (Free L1 Quotes + Trades)</option>
+          <option value="polygon">Polygon.io (Stocks L1 Quotes + Trades)</option>
+        </select>
+      </label>
+
+      <label class="llm-field" id="wsKeyField">
+        <span>API Key / Token</span>
+        <input id="wsApiKeyInput" type="password" placeholder="API key..." autocomplete="off" spellcheck="false" />
+      </label>
+
+      <label class="llm-field" id="wsSecretField" hidden>
+        <span>API Secret <span class="muted">(Alpaca only)</span></span>
+        <input id="wsApiSecretInput" type="password" placeholder="APCA-API-SECRET-KEY..." autocomplete="off" spellcheck="false" />
+      </label>
+
+      <p id="wsProviderHint" class="settings-hint"></p>
+
+      <div class="llm-dialog-foot">
+        <button type="button" id="wsClearKeyBtn" class="btn ghost danger-text">Disconnect &amp; Clear</button>
+        <div class="llm-dialog-foot-right">
+          <button type="button" id="wsCancelBtn" class="btn ghost">Cancel</button>
+          <button type="submit" id="wsSaveBtn" class="btn primary">Save &amp; Connect</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="llmPromptDialog" class="llm-dialog llm-prompt-dialog" aria-labelledby="llmPromptDialogTitle">
+    <div class="llm-dialog-form">
+      <div class="llm-dialog-head">
+        <div>
+          <h3 id="llmPromptDialogTitle">Live LLM Prompt Preview</h3>
+          <p class="panel-sub">Exact causal System + User prompt assembled from current market state</p>
+        </div>
+        <button type="button" id="llmPromptCloseBtn" class="btn ghost icon-btn" aria-label="Close Prompt Preview">×</button>
+      </div>
+      <div class="llm-prompt-section">
+        <h4>System Prompt</h4>
+        <pre id="llmPromptSystemPre" class="llm-prompt-pre"></pre>
+      </div>
+      <div class="llm-prompt-section">
+        <h4>User Prompt</h4>
+        <pre id="llmPromptUserPre" class="llm-prompt-pre"></pre>
+      </div>
+      <div class="llm-dialog-foot">
+        <span id="llmPromptCharsNote" class="muted"></span>
+        <div class="llm-dialog-foot-right">
+          <button type="button" id="llmCopyPromptBtn" class="btn ghost">Copy Prompt</button>
+          <button type="button" id="llmPromptDoneBtn" class="btn primary">Close</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="src/app.js?v=20261215b"></script>
 </body>
 </html>
