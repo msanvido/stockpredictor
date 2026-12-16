@@ -1249,6 +1249,7 @@
   .dot.mbeta { background: var(--indigo); box-shadow: 0 0 6px rgba(129, 140, 248, 0.55); }
   .dot.ema { background: var(--amber); }
   .dot.ar1 { background: var(--purple); }
+  .dot.llm { background: #facc15; box-shadow: 0 0 7px rgba(250, 204, 21, 0.75); }
   .dot.shift { background: transparent; border: 1.5px dashed var(--amber); }
   .dot.event { background: #38bdf8; box-shadow: 0 0 6px rgba(56, 189, 248, 0.7); }
   .dot.ok { background: linear-gradient(135deg, var(--up) 50%, var(--down) 50%); }
@@ -2128,6 +2129,316 @@
 
   .panel {
     scroll-margin-top: 96px;
+  }
+
+  /* On-Demand LLM Forecast Panel & Setup Dialog */
+  .btn.llm-btn {
+    background: linear-gradient(135deg, #eab308, #d97706);
+    border-color: rgba(250, 204, 21, 0.5);
+    color: #0b1120;
+    font-weight: 700;
+  }
+
+  .btn.llm-btn:hover:not(:disabled) {
+    filter: brightness(1.08);
+    box-shadow: 0 0 18px -4px rgba(250, 204, 21, 0.55);
+  }
+
+  .llm-dot {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    display: inline-block;
+  }
+
+  .llm-dot.ready {
+    background: var(--up-bright);
+    box-shadow: 0 0 7px rgba(52, 211, 153, 0.75);
+  }
+
+  .llm-panel {
+    background:
+      radial-gradient(circle at 100% 0%, rgba(250, 204, 21, 0.08), transparent 45%),
+      linear-gradient(180deg var(--in-oklab), rgba(18, 27, 45, 0.94), rgba(12, 18, 32, 0.96));
+  }
+
+  .llm-panel-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .llm-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .llm-empty,
+  .llm-loading {
+    padding-block: 14px;
+    padding-inline: 14px;
+    border-radius: var(--radius-md);
+    background: rgba(7, 11, 20, 0.5);
+    border: 1px dashed var(--border-default);
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .llm-error {
+    padding-block: 12px;
+    padding-inline: 14px;
+    border-radius: var(--radius-md);
+    background: rgba(244, 63, 94, 0.12);
+    border: 1px solid rgba(244, 63, 94, 0.35);
+    color: #fda4af;
+    font-size: 0.8rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .llm-summary-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-block: 10px;
+    padding-inline: 12px;
+    border-radius: var(--radius-md);
+    background: rgba(7, 11, 20, 0.6);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .llm-summary-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .llm-thesis {
+    font-size: 0.84rem;
+    line-height: 1.5;
+    color: var(--text-primary);
+  }
+
+  .llm-horizons-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px;
+  }
+
+  .llm-h-card {
+    padding-block: 9px;
+    padding-inline: 11px;
+    border-radius: var(--radius-sm);
+    background: rgba(7, 11, 20, 0.56);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .llm-h-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--text-muted);
+  }
+
+  .llm-h-price {
+    font-family: var(--font-mono);
+    font-size: 0.96rem;
+    font-weight: 700;
+    color: #fde047;
+  }
+
+  .llm-h-sub {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--text-secondary);
+  }
+
+  .llm-details-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 12px;
+  }
+
+  .llm-detail-box {
+    padding-block: 10px;
+    padding-inline: 12px;
+    border-radius: var(--radius-sm);
+    background: rgba(7, 11, 20, 0.45);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .llm-detail-box h4 {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    margin: 0;
+  }
+
+  .llm-bullets {
+    margin: 0;
+    padding-inline-start: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    line-height: 1.4;
+  }
+
+  .llm-cat-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  /* Native <dialog> Modal for LLM Setup */
+  .llm-dialog {
+    margin: auto;
+    padding: 0;
+    inline-size: min(560px, calc(100vw - 24px));
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    background: linear-gradient(180deg, #131c31, #0c1322);
+    color: var(--text-primary);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
+  }
+
+  .llm-dialog::backdrop {
+    background: rgba(4, 7, 14, 0.72);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+
+  .llm-dialog-form {
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .llm-dialog-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .llm-dialog-head h3 {
+    font-size: 1.05rem;
+    font-weight: 700;
+  }
+
+  .llm-privacy-note {
+    padding-block: 9px;
+    padding-inline: 12px;
+    border-radius: var(--radius-sm);
+    background: rgba(16, 185, 129, 0.10);
+    border: 1px solid rgba(16, 185, 129, 0.3);
+    font-size: 0.75rem;
+    color: #a7f3d0;
+    line-height: 1.45;
+  }
+
+  .llm-form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+
+  .llm-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .llm-field input,
+  .llm-field select {
+    background: rgba(7, 11, 20, 0.85);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    padding-block: 8px;
+    padding-inline: 10px;
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+  }
+
+  .llm-key-row {
+    display: flex;
+    gap: 8px;
+  }
+
+  .llm-key-row input {
+    flex: 1;
+    min-inline-size: 0;
+  }
+
+  .llm-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .llm-preset-btn {
+    background: rgba(7, 11, 20, 0.65);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-pill);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 0.69rem;
+    padding-block: 3px;
+    padding-inline: 9px;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease;
+  }
+
+  .llm-preset-btn:hover {
+    border-color: var(--blue-bright);
+    color: var(--text-primary);
+  }
+
+  .llm-dialog-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-block-start: 8px;
+    border-block-start: 1px solid var(--border-subtle);
+  }
+
+  .llm-dialog-foot-right {
+    display: flex;
+    gap: 8px;
+  }
+
+  .danger-text {
+    color: #fda4af;
   }
 }
 

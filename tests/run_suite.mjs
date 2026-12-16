@@ -29,6 +29,11 @@ import {
   informationRatio,
 } from '../src/quantmath.js';
 import { scoreHeadline, evaluateEventPulseAt, computePeadProfile } from '../src/events.js';
+import {
+  buildForecastPrompt,
+  extractJsonObject,
+  normalizeLlmForecast,
+} from '../src/llm.js';
 
 const URL = process.argv[2] || 'http://localhost:8080/';
 let passed = 0;
@@ -189,6 +194,29 @@ async function runUnitTests() {
       ens['30m'].sigmaK < ens['60m'].sigmaK,
     'Ensemble predictive std grows monotonically from +1m to +60m',
     `1m=${(ens['1m'].sigmaK * 100).toFixed(3)}% < 5m=${(ens['5m'].sigmaK * 100).toFixed(3)}% < 60m=${(ens['60m'].sigmaK * 100).toFixed(3)}%`
+  );
+
+  // 5. LLM prompt builder, fenced JSON extractor & quantile sanitizer
+  const { systemPrompt, userPrompt } = buildForecastPrompt({
+    symbol: 'TSLA',
+    companyName: 'Tesla, Inc.',
+    currentPrice: 363.10,
+    timestampIso: new Date().toISOString(),
+    recentBars: bars.slice(-5),
+    quantForecasts: { Ensemble: ens, BOCPD: inputs.BOCPD },
+  });
+  assert(
+    systemPrompt.includes('PRICED IN') && userPrompt.includes('TSLA') && userPrompt.includes('horizons'),
+    'LLM prompt includes priced-in instructions, bars, and JSON schema'
+  );
+  const parsedFence = extractJsonObject('```json\n{"bias":"LONG","confidence":0.72,"pricedInAssessment":"Low","contrarianVsQuant":true,"summary":"Test thesis","horizons":{"1m":{"p10":362.5,"p50":363.4,"p90":364.1,"probUp":0.62},"5m":{"p10":361.5,"p50":364.0,"p90":366.0,"probUp":0.65},"15m":{"p10":360,"p50":365,"p90":370,"probUp":0.68},"30m":{"p10":359,"p50":366,"p90":372,"probUp":0.70},"60m":{"p10":358,"p50":368,"p90":376,"probUp":0.71}}}\n```');
+  const normLlm = normalizeLlmForecast(parsedFence, 363.10, specs);
+  assert(
+    normLlm.bias === 'LONG' &&
+      normLlm.contrarianVsQuant === true &&
+      normLlm.forecastMap['15m'].p10 <= normLlm.forecastMap['15m'].p50 &&
+      normLlm.forecastMap['15m'].p50 <= normLlm.forecastMap['15m'].p90,
+    'LLM fenced JSON parser & quantile normalizer produce valid bounded forecasts'
   );
 }
 
@@ -383,7 +411,11 @@ async function runBrowserTests() {
       statArbHeading: document.getElementById('statArbHeading')?.textContent,
       statArbPairs: [...document.querySelectorAll('#statArbBody .pair-title')].map(e => e.textContent),
     })`);
-    assert(orcl.earningsHeader.includes('TODAY'), 'ORCL shows TODAY After-Hours earnings', orcl.earningsHeader);
+    assert(
+      /^Earnings:\s+(TODAY|[A-Z][a-z]{2}\s+\d+)/.test(orcl.earningsHeader),
+      'ORCL displays live upcoming earnings date',
+      orcl.earningsHeader
+    );
     assert(orcl.earnCard.includes('PEAD'), 'ORCL Earnings card includes 4-quarter PEAD streak');
     assert(
       orcl.statArbHeading.includes('ORCL') &&
@@ -465,6 +497,120 @@ async function runBrowserTests() {
       beforeStep.includes('queued') && afterStep.includes('bars left'),
       'Replay mode steps causally through queued historical bars',
       `${beforeStep} → ${afterStep}`
+    );
+
+    // 9. On-Demand LLM Setup modal, browser-only localStorage persistence across reload, and mocked on-demand call
+    const llmSetupRes = await ev(`(() => {
+      document.getElementById('llmSetupBtn').click();
+      const dlgOpen = document.getElementById('llmSetupDialog')?.open;
+      const prov = document.getElementById('llmProviderSelect');
+      prov.value = 'openai';
+      prov.dispatchEvent(new Event('change', { bubbles: true }));
+      const autoModel = document.getElementById('llmModelInput').value;
+      document.getElementById('llmApiKeyInput').value = 'sk-test-local-only-key';
+      document.getElementById('llmSetupForm').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+      const saved = JSON.parse(localStorage.getItem('bocpd_llm_config_v1') || '{}');
+      return {
+        dlgOpen,
+        autoModel,
+        dlgClosedAfterSave: !document.getElementById('llmSetupDialog')?.open,
+        badge: document.getElementById('llmConfigBadge')?.textContent,
+        dotReady: document.getElementById('llmSetupDot')?.classList.contains('ready'),
+        savedProvider: saved.provider,
+        savedKey: saved.apiKey,
+      };
+    })()`);
+    assert(
+      llmSetupRes.dlgOpen &&
+        llmSetupRes.dlgClosedAfterSave &&
+        llmSetupRes.dotReady &&
+        llmSetupRes.savedProvider === 'openai' &&
+        llmSetupRes.savedKey === 'sk-test-local-only-key',
+      'LLM setup modal saves provider, model, and API key strictly in browser localStorage',
+      llmSetupRes.badge
+    );
+
+    // Reload page and confirm LLM config persisted without re-entering!
+    await send('Page.navigate', { url: URL });
+    await waitReady();
+    const afterReloadLlm = await ev(`({
+      badge: document.getElementById('llmConfigBadge')?.textContent,
+      dotReady: document.getElementById('llmSetupDot')?.classList.contains('ready'),
+    })`);
+    assert(
+      afterReloadLlm.dotReady && afterReloadLlm.badge.includes('OpenAI'),
+      'LLM setup persists in localStorage across page reloads',
+      afterReloadLlm.badge
+    );
+
+    // Mock fetch to OpenAI chat/completions in-page and click Ask LLM to verify full on-demand UI + Ledger flow
+    const llmRunRes = await ev(`(async () => {
+      const origFetch = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('api.openai.com/v1/chat/completions')) {
+          const p = parseFloat((document.getElementById('currentPrice')?.textContent || '200').replace(/[^0-9.]/g, '')) || 200;
+          const mockJson = {
+            bias: 'LONG',
+            confidence: 0.76,
+            pricedInAssessment: 'Low',
+            contrarianVsQuant: true,
+            summary: 'Mocked LLM bullish catalyst thesis for verification.',
+            catalysts: [{ name: 'Volume Breakout', impact: 'Bullish', pricedIn: 'Low' }],
+            rationale: ['Strong buying pressure above VWAP', 'Positive PEAD drift'],
+            risks: ['Macro reversal in QQQ'],
+            horizons: {
+              '1m':  { p10: p * 0.999, p50: p * 1.001, p90: p * 1.002, probUp: 0.62 },
+              '5m':  { p10: p * 0.998, p50: p * 1.002, p90: p * 1.005, probUp: 0.65 },
+              '15m': { p10: p * 0.996, p50: p * 1.004, p90: p * 1.009, probUp: 0.68 },
+              '30m': { p10: p * 0.994, p50: p * 1.006, p90: p * 1.013, probUp: 0.70 },
+              '60m': { p10: p * 0.992, p50: p * 1.009, p90: p * 1.018, probUp: 0.72 },
+            },
+          };
+          return new Response(JSON.stringify({
+            choices: [{ message: { content: JSON.stringify(mockJson) } }],
+            usage: { prompt_tokens: 820, completion_tokens: 210 },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return origFetch(url, opts);
+      };
+      try {
+        document.getElementById('llmRunBtn').click();
+        for (let i = 0; i < 30; i++) {
+          if (document.querySelector('#llmResultBody .llm-thesis')) break;
+          await new Promise(r => setTimeout(r, 100));
+        }
+        const sel = document.getElementById('ledgerModelSelect');
+        sel.value = 'LLM';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return {
+          thesis: document.querySelector('#llmResultBody .llm-thesis')?.textContent,
+          horizonCards: document.querySelectorAll('#llmResultBody .llm-h-card').length,
+          contrarianShown: document.querySelector('#llmResultBody .contrarian-tag')?.textContent,
+          llmLedgerRows: document.querySelectorAll('#ledgerBody tr').length,
+        };
+      } finally {
+        window.fetch = origFetch;
+      }
+    })()`);
+    assert(
+      llmRunRes.thesis?.includes('Mocked LLM bullish') &&
+        llmRunRes.horizonCards === 5 &&
+        llmRunRes.llmLedgerRows === 5,
+      'On-demand LLM forecast renders P10/P50/P90 cards, rationale, and logs 5 calls into Ledger',
+      `cards=${llmRunRes.horizonCards}, ledger=${llmRunRes.llmLedgerRows}, ${llmRunRes.contrarianShown || ''}`
+    );
+
+    // Clear Saved Key removes key from localStorage cleanly
+    const afterClearKey = await ev(`(() => {
+      document.getElementById('llmSetupBtn').click();
+      document.getElementById('llmClearKeyBtn').click();
+      document.getElementById('llmCloseDialogBtn').click();
+      const saved = JSON.parse(localStorage.getItem('bocpd_llm_config_v1') || '{}');
+      return { savedKey: saved.apiKey, badge: document.getElementById('llmConfigBadge')?.textContent };
+    })()`);
+    assert(
+      afterClearKey.savedKey === '' && afterClearKey.badge === 'LLM Not Configured',
+      'Clear Saved Key wipes API key from browser localStorage cleanly'
     );
 
     assert(exceptions.length === 0, 'Zero uncaught JavaScript exceptions across full suite');

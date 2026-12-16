@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=20261214h" />
+  <link rel="stylesheet" href="styles.css?v=20261215a" />
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
@@ -124,6 +124,14 @@
             <path d="M2.75 8A5.25 5.25 0 1 1 4.3 11.7M2.75 8V4.75M2.75 8H6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
           <span>Reset</span>
+        </button>
+        <button id="askLlmBtn" class="btn llm-btn" title="Run on-demand LLM catalyst & price forecast for current stock">
+          <span aria-hidden="true">✦</span>
+          <span>Ask LLM</span>
+        </button>
+        <button id="llmSetupBtn" class="btn ghost" title="Configure LLM provider, model, and browser-local API key">
+          <span id="llmSetupDot" class="llm-dot" aria-hidden="true"></span>
+          <span>LLM Setup</span>
         </button>
         <div class="status-pill">
           <span id="statusDot" class="status-dot" aria-hidden="true"></span>
@@ -263,6 +271,7 @@
             <button type="button" class="legend-item active" data-series="marketBeta" aria-pressed="true"><i class="dot mbeta"></i>MarketBeta</button>
             <button type="button" class="legend-item active" data-series="ema" aria-pressed="true"><i class="dot ema"></i>EMA+Vol</button>
             <button type="button" class="legend-item active" data-series="ar1" aria-pressed="true"><i class="dot ar1"></i>AR(1)</button>
+            <button type="button" class="legend-item active" data-series="llm" aria-pressed="true"><i class="dot llm"></i>LLM</button>
             <button type="button" class="legend-item active" data-series="shifts" aria-pressed="true"><i class="dot shift"></i>Shifts</button>
             <button type="button" class="legend-item active" data-series="events" aria-pressed="true"><i class="dot event"></i>Events</button>
             <button type="button" class="legend-item active" data-series="markers" aria-pressed="true"><i class="dot ok"></i>Scored</button>
@@ -311,6 +320,25 @@
         <span class="section-sub">Ensemble projection, BOCPD ±1σ band, and GARCH 95% VaR / ES · Click any card to inspect horizon</span>
       </div>
       <div id="horizonCards" class="horizon-cards"></div>
+    </section>
+
+    <section class="panel llm-panel" id="llmPanel" aria-label="On-demand LLM stock and catalyst forecast">
+      <div class="panel-head">
+        <div>
+          <h3>On-Demand LLM Catalyst Forecast</h3>
+          <p class="panel-sub">Runs only when you click Predict · Uses live bars, BOCPD/HMM/OrderFlow telemetry, news &amp; earnings · API key stays in your browser</p>
+        </div>
+        <div class="llm-panel-actions">
+          <span id="llmConfigBadge" class="badge neutral">LLM Not Configured</span>
+          <button type="button" id="llmPanelSetupBtn" class="btn ghost">Setup</button>
+          <button type="button" id="llmRunBtn" class="btn llm-btn">✦ Predict with LLM</button>
+        </div>
+      </div>
+      <div id="llmResultBody" class="llm-body">
+        <div class="llm-empty">
+          Click <strong>✦ Predict with LLM</strong> to generate an on-demand P10/P50/P90 forecast, priced-in assessment, and written catalyst rationale for the active stock.
+        </div>
+      </div>
     </section>
 
     <section aria-label="Quantitative risk, regime, and statistical significance diagnostics">
@@ -443,6 +471,7 @@
               <option value="MarketBeta">MarketBeta</option>
               <option value="EMA+Vol">EMA+Vol</option>
               <option value="AR(1)">AR(1)</option>
+              <option value="LLM">LLM (On-Demand)</option>
               <option value="all">All Models</option>
             </select>
             <div class="horizon-pills ledger-pills" id="ledgerHorizonPills" role="group" aria-label="Filter prediction ledger by horizon">
@@ -571,6 +600,77 @@
     </section>
   </div>
 
-  <script type="module" src="src/app.js?v=20261214k"></script>
+  <dialog id="llmSetupDialog" class="llm-dialog" aria-labelledby="llmDialogTitle">
+    <form id="llmSetupForm" class="llm-dialog-form" method="dialog">
+      <div class="llm-dialog-head">
+        <div>
+          <h3 id="llmDialogTitle">LLM Forecast Setup</h3>
+          <p class="panel-sub">Configure provider, model &amp; API key · Cached only in browser <code>localStorage</code></p>
+        </div>
+        <button type="button" id="llmCloseDialogBtn" class="btn ghost icon-btn" aria-label="Close LLM Setup">×</button>
+      </div>
+
+      <div class="llm-privacy-note">
+        <strong>Browser-only storage:</strong> Your API key is saved solely in this browser's <code>localStorage</code> (never stored on or sent through any backend). Requests go directly from your browser to your selected provider and only run when you click <strong>Ask LLM</strong>.
+      </div>
+
+      <div class="llm-form-grid">
+        <label class="llm-field">
+          <span>Provider</span>
+          <select id="llmProviderSelect">
+            <option value="gemini">Google Gemini</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic Claude</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="custom">Custom / Local (Ollama, LM Studio)</option>
+          </select>
+        </label>
+
+        <label class="llm-field">
+          <span>Model</span>
+          <input id="llmModelInput" type="text" list="llmModelSuggestions" placeholder="e.g. gemini-2.5-flash" autocomplete="off" spellcheck="false" required />
+          <datalist id="llmModelSuggestions"></datalist>
+        </label>
+      </div>
+
+      <div id="llmModelPresets" class="llm-presets" aria-label="Suggested models"></div>
+
+      <label class="llm-field">
+        <span>API Key</span>
+        <div class="llm-key-row">
+          <input id="llmApiKeyInput" type="password" placeholder="AIzaSy…" autocomplete="off" spellcheck="false" />
+          <button type="button" id="llmToggleKeyBtn" class="btn ghost">Show</button>
+        </div>
+      </label>
+
+      <div class="llm-form-grid">
+        <label class="llm-field">
+          <span>Base URL <span class="muted">(optional override)</span></span>
+          <input id="llmBaseUrlInput" type="url" placeholder="Uses provider default" autocomplete="off" spellcheck="false" />
+        </label>
+
+        <label class="llm-field">
+          <span>Temperature</span>
+          <select id="llmTempSelect">
+            <option value="0.1">0.1 · Deterministic</option>
+            <option value="0.2" selected>0.2 · Calibrated (Recommended)</option>
+            <option value="0.4">0.4 · Exploratory</option>
+          </select>
+        </label>
+      </div>
+
+      <p id="llmProviderHint" class="settings-hint"></p>
+
+      <div class="llm-dialog-foot">
+        <button type="button" id="llmClearKeyBtn" class="btn ghost danger-text">Clear Saved Key</button>
+        <div class="llm-dialog-foot-right">
+          <button type="button" id="llmCancelBtn" class="btn ghost">Cancel</button>
+          <button type="submit" id="llmSaveBtn" class="btn primary">Save Setup</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="src/app.js?v=20261215a"></script>
 </body>
 </html>

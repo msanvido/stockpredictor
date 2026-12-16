@@ -36,6 +36,7 @@ export class StockForecastChart {
       marketBeta: true,
       ema: true,
       ar1: true,
+      llm: true,
       shifts: true,
       events: true,
       markers: true,
@@ -74,6 +75,7 @@ export class StockForecastChart {
       hmmForecast,
       marketBetaForecast,
       ensembleForecast,
+      llmForecast = null,
       regimeShiftIndices = [],
       chartEvents = [], // [{ barIdx, time, title, category, sentiment, impact, manual }]
       scoredMarkers = [],
@@ -173,6 +175,7 @@ export class StockForecastChart {
         this.visibility.hmm ? hmmForecast?.[h.key] : null,
         this.visibility.marketBeta ? marketBetaForecast?.[h.key] : null,
         this.visibility.ensemble ? ensembleForecast?.[h.key] : null,
+        this.visibility.llm ? llmForecast?.[h.key] : null,
       ];
       for (const fc of activeFcs) {
         if (fc) {
@@ -625,6 +628,7 @@ export class StockForecastChart {
     if (this.visibility.orderFlow && orderFlowForecast) drawForecastLine(orderFlowForecast, '#f472b6', true, 1.8, false);
     if (this.visibility.bocpd) drawForecastLine(bocpdForecast, '#60a5fa', false, 2.1, false);
     if (this.visibility.ensemble) drawForecastLine(ensembleForecast, '#34d399', false, 2.6, true);
+    if (this.visibility.llm && llmForecast) drawForecastLine(llmForecast, '#facc15', true, 2.3, true);
 
     // Current Price Glowing Dot & Right-Axis Price Tag
     if (lastBar) {
@@ -1047,6 +1051,7 @@ export class StockForecastChart {
         const mbeta = marketBetaForecast?.[nearestH.key];
         const ema = emaForecast?.[nearestH.key];
         const ar1 = ar1Forecast?.[nearestH.key];
+        const llm = llmForecast?.[nearestH.key];
 
         if (ens) {
           const ey = yForPrice(ens.price);
@@ -1060,6 +1065,7 @@ export class StockForecastChart {
 
           const rows = [
             ['Ensemble', ens ? `$${ens.price.toFixed(2)}` : '—', '#34d399'],
+            ...(llm ? [['✦ LLM', `$${llm.price.toFixed(2)}`, '#facc15']] : []),
             ['BOCPD', boc ? `$${boc.price.toFixed(2)}` : '—', '#60a5fa'],
             ...(flow ? [['OrderFlow', `$${flow.price.toFixed(2)}`, '#f472b6']] : []),
             ...(oug ? [['OU-GARCH', `$${oug.price.toFixed(2)}`, '#14b8a6']] : []),

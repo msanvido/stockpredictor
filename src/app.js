@@ -1,4 +1,4 @@
-import { BOCPDModel } from './bocpd.js?v=20261214k';
+import { BOCPDModel } from './bocpd.js?v=20261215a';
 import {
   EMATrendModel,
   AR1MeanReversionModel,
@@ -11,7 +11,7 @@ import {
   evaluateDirectionalOutcome,
   enrichModelQuantiles,
   buildEnsembleForecast,
-} from './models.js?v=20261214k';
+} from './models.js?v=20261215a';
 import {
   sharpeRatio,
   sharpeTStat,
@@ -26,11 +26,19 @@ import {
   brierScore,
   forecastSkillScore,
   informationRatio,
-} from './quantmath.js?v=20261214k';
-import { fetchIntradayBars, fetchOneMinuteBars } from './data.js?v=20261214k';
-import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261214k';
-import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261214k';
-import { StockForecastChart } from './chart.js?v=20261214k';
+} from './quantmath.js?v=20261215a';
+import { fetchIntradayBars, fetchOneMinuteBars } from './data.js?v=20261215a';
+import { fetchCachedBars, seedBarCache, runStatArbScan } from './statarb.js?v=20261215a';
+import { fetchTickerEvents, scoreHeadline, evaluateEventPulseAt, computePeadProfile } from './events.js?v=20261215a';
+import {
+  LLM_PROVIDERS,
+  loadLlmConfig,
+  saveLlmConfig,
+  clearLlmApiKey,
+  isLlmConfigured,
+  requestLlmForecast,
+} from './llm.js?v=20261215a';
+import { StockForecastChart } from './chart.js?v=20261215a';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -89,6 +97,7 @@ const MODEL_COLORS = {
   MarketBeta: 'mbeta',
   'EMA+Vol': 'ema',
   'AR(1)': 'ar1',
+  LLM: 'llm',
 };
 
 const PLAY_ICON = `<svg class="btn-icon" width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 2.75L13 8L4.5 13.25V2.75Z" /></svg>`;
@@ -154,9 +163,19 @@ class StockPredictorApp {
     this.dataSource = '';
     this.loadSeq = 0;
 
+    // On-demand LLM forecast state (config cached strictly in browser localStorage)
+    this.llmConfig = loadLlmConfig();
+    this.llmForecastByTicker = new Map();
+    this.llmLoggedCallsByTicker = new Map();
+    this.llmInFlight = false;
+    this.pendingLlmRunAfterSetup = false;
+    this.lastQuantForecasts = null;
+    this.lastWindowWinner = null;
+
     this.chart = new StockForecastChart(document.getElementById('forecastChart'));
     this.bindUI();
     this.renderTickerPills();
+    this.updateLlmConfigUI();
     this.startCountdownTicker();
     this.loadTicker(this.activeTicker);
   }
@@ -332,6 +351,9 @@ class StockPredictorApp {
         this.refreshStatArb(true);
       });
     }
+
+    // On-Demand LLM Forecast triggers & Setup Modal
+    this.bindLlmUI();
 
     // Catalyst Simulator form & clear button
     const addEventForm = document.getElementById('addEventForm');
@@ -850,6 +872,30 @@ class StockPredictorApp {
         if (benchBar && benchBar.close > 0) {
           this.crossAsset.update(bar.close, benchBar.close, null, null);
           prevBenchClose = benchBar.close;
+        }
+      }
+    }
+
+    // Re-attach any on-demand LLM calls previously made for this ticker so they score live as new bars arrive
+    const savedLlmCalls = this.llmLoggedCallsByTicker.get(this.activeTicker) || [];
+    for (const c of savedLlmCalls) {
+      const cloned = { ...c, resolvedIdx: null, actualTime: null, actualPrice: null, outcome: null, correct: null, expired: false };
+      this.predictions.push(cloned);
+      // Causally score if a real bar >= targetTime already exists
+      if (cloned.horizonKey === '1m') {
+        const targetMin = Math.round(cloned.targetTime / 60_000) * 60_000;
+        const exactClose = this.oneMinCloseByTime.get(targetMin);
+        if (Number.isFinite(exactClose)) {
+          this.finalizeScoredPrediction(cloned, this.visibleBars.length - 1, targetMin, exactClose, null);
+        }
+      } else {
+        for (let bi = 0; bi < this.visibleBars.length; bi++) {
+          const b = this.visibleBars[bi];
+          if (b.time >= cloned.targetTime && b.time - cloned.targetTime <= 5 * 60_000) {
+            const benchClose = this.benchByTime.get(b.time)?.close ?? null;
+            this.finalizeScoredPrediction(cloned, bi, b.time, b.close, benchClose);
+            break;
+          }
         }
       }
     }
@@ -1590,22 +1636,26 @@ class StockPredictorApp {
     const startIdx = Math.max(0, this.visibleBars.length - visibleHistory);
 
     // Update Active Prediction Call & Dynamic Past-Window Winner Brief
+    const allQuantMap = {
+      Ensemble: ensembleFc,
+      BOCPD: bocpdFc,
+      OrderFlow: orderFlowFc,
+      'OU-GARCH': ouGarchFc,
+      RegimeHMM: hmmFc,
+      ...(marketBetaFc ? { MarketBeta: marketBetaFc } : {}),
+      'EMA+Vol': emaFc,
+      'AR(1)': ar1Fc,
+    };
+    this.lastQuantForecasts = allQuantMap;
+
     const windowWinnerModel = this.renderPredictionBrief({
       lastBar,
       specs,
       startIdx,
       visibleHistory,
-      allForecasts: {
-        Ensemble: ensembleFc,
-        BOCPD: bocpdFc,
-        OrderFlow: orderFlowFc,
-        'OU-GARCH': ouGarchFc,
-        RegimeHMM: hmmFc,
-        ...(marketBetaFc ? { MarketBeta: marketBetaFc } : {}),
-        'EMA+Vol': emaFc,
-        'AR(1)': ar1Fc,
-      },
+      allForecasts: allQuantMap,
     });
+    this.lastWindowWinner = windowWinnerModel;
 
     // Update Asymmetric & Long/Short Error Summary strip
     this.renderErrorSummary(allHorizonErrors, filteredErrors, startIdx);
@@ -1613,13 +1663,15 @@ class StockPredictorApp {
     // Update Quant Risk, Regime & Statistical Significance Diagnostics (Levels 2, 5, 8, 10)
     this.renderQuantDiagnostics(ouGarchFc, filteredErrors, startIdx);
 
-    // Accuracy Scorecard, Live Ledger & News/Catalysts Feed
+    // Accuracy Scorecard, Live Ledger, LLM Panel & News/Catalysts Feed
     this.renderScorecard(activeHorizonWeights, windowWinnerModel);
     this.renderLedger();
+    this.renderLlmPanel();
     const allEvents = this.getAllActiveEvents();
     this.renderEventsPanel(lastBar.time, allEvents);
 
-    // Chart
+    // Chart (overlays on-demand LLM trajectory if user ran one for this ticker)
+    const activeLlm = this.llmForecastByTicker.get(this.activeTicker);
     this.chart.render({
       bars: this.visibleBars,
       bocpdForecast: bocpdFc,
@@ -1630,6 +1682,7 @@ class StockPredictorApp {
       hmmForecast: hmmFc,
       marketBetaForecast: marketBetaFc,
       ensembleForecast: ensembleFc,
+      llmForecast: activeLlm?.forecastMap || null,
       regimeShiftIndices: this.regimeShiftIndices,
       chartEvents: this.mapEventsToBars(allEvents),
       scoredMarkers: horizonScoredMarkers,
@@ -2265,7 +2318,7 @@ class StockPredictorApp {
 
     const activePending = [];
     if (modelFilter === 'all') {
-      const modelOrder = ['Ensemble', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'MarketBeta', 'EMA+Vol', 'AR(1)'];
+      const modelOrder = ['Ensemble', 'LLM', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'MarketBeta', 'EMA+Vol', 'AR(1)'];
       for (const hKey of HORIZON_KEYS) {
         for (const mName of modelOrder) {
           const item = latestPendingByKey.get(`${mName}::${hKey}`);
@@ -2812,6 +2865,413 @@ class StockPredictorApp {
     } finally {
       if (scanSeq === this.statArbSeq && scanBtn) scanBtn.disabled = false;
     }
+  }
+
+  // =========================================================================
+  // ON-DEMAND LLM FORECAST & BROWSER-LOCAL SETUP
+  // =========================================================================
+
+  bindLlmUI() {
+    const dialog = document.getElementById('llmSetupDialog');
+    const form = document.getElementById('llmSetupForm');
+    const providerSel = document.getElementById('llmProviderSelect');
+    const modelInput = document.getElementById('llmModelInput');
+    const keyInput = document.getElementById('llmApiKeyInput');
+    const toggleKeyBtn = document.getElementById('llmToggleKeyBtn');
+    const baseUrlInput = document.getElementById('llmBaseUrlInput');
+    const tempSel = document.getElementById('llmTempSelect');
+
+    const openSetup = (runAfterSave = false) => {
+      this.pendingLlmRunAfterSetup = runAfterSave;
+      this.populateLlmDialogFields();
+      if (dialog && typeof dialog.showModal === 'function') {
+        if (!dialog.open) dialog.showModal();
+      }
+    };
+
+    const closeSetup = () => {
+      this.pendingLlmRunAfterSetup = false;
+      if (dialog?.open) dialog.close();
+    };
+
+    document.getElementById('llmSetupBtn')?.addEventListener('click', () => openSetup(false));
+    document.getElementById('llmPanelSetupBtn')?.addEventListener('click', () => openSetup(false));
+    document.getElementById('llmCloseDialogBtn')?.addEventListener('click', closeSetup);
+    document.getElementById('llmCancelBtn')?.addEventListener('click', closeSetup);
+
+    // Close dialog when clicking on native backdrop
+    dialog?.addEventListener('click', (e) => {
+      if (e.target === dialog) closeSetup();
+    });
+
+    providerSel?.addEventListener('change', () => {
+      const spec = LLM_PROVIDERS[providerSel.value] || LLM_PROVIDERS.gemini;
+      if (modelInput) modelInput.value = spec.defaultModel;
+      if (baseUrlInput) baseUrlInput.placeholder = spec.defaultBaseUrl;
+      this.renderLlmProviderMetadata(spec);
+    });
+
+    toggleKeyBtn?.addEventListener('click', () => {
+      if (!keyInput) return;
+      const isPwd = keyInput.type === 'password';
+      keyInput.type = isPwd ? 'text' : 'password';
+      toggleKeyBtn.textContent = isPwd ? 'Hide' : 'Show';
+    });
+
+    document.getElementById('llmClearKeyBtn')?.addEventListener('click', () => {
+      this.llmConfig = clearLlmApiKey();
+      if (keyInput) keyInput.value = '';
+      this.updateLlmConfigUI();
+    });
+
+    form?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      this.llmConfig = saveLlmConfig({
+        provider: providerSel?.value || 'gemini',
+        model: modelInput?.value || '',
+        apiKey: keyInput?.value || '',
+        baseUrl: baseUrlInput?.value || '',
+        temperature: Number(tempSel?.value ?? 0.2),
+      });
+      this.updateLlmConfigUI();
+      const shouldRun = this.pendingLlmRunAfterSetup && isLlmConfigured(this.llmConfig);
+      closeSetup();
+      if (shouldRun) {
+        this.runLlmPrediction();
+      }
+    });
+
+    const triggerRun = () => {
+      if (!isLlmConfigured(this.llmConfig)) {
+        openSetup(true);
+        return;
+      }
+      this.runLlmPrediction();
+    };
+
+    document.getElementById('askLlmBtn')?.addEventListener('click', triggerRun);
+    document.getElementById('llmRunBtn')?.addEventListener('click', triggerRun);
+  }
+
+  populateLlmDialogFields() {
+    const cfg = this.llmConfig || loadLlmConfig();
+    const spec = LLM_PROVIDERS[cfg.provider] || LLM_PROVIDERS.gemini;
+    const providerSel = document.getElementById('llmProviderSelect');
+    const modelInput = document.getElementById('llmModelInput');
+    const keyInput = document.getElementById('llmApiKeyInput');
+    const toggleKeyBtn = document.getElementById('llmToggleKeyBtn');
+    const baseUrlInput = document.getElementById('llmBaseUrlInput');
+    const tempSel = document.getElementById('llmTempSelect');
+
+    if (providerSel) providerSel.value = cfg.provider;
+    if (modelInput) modelInput.value = cfg.model || spec.defaultModel;
+    if (keyInput) {
+      keyInput.value = cfg.apiKey || '';
+      keyInput.type = 'password';
+    }
+    if (toggleKeyBtn) toggleKeyBtn.textContent = 'Show';
+    if (baseUrlInput) {
+      baseUrlInput.value = cfg.baseUrl || '';
+      baseUrlInput.placeholder = spec.defaultBaseUrl;
+    }
+    if (tempSel) tempSel.value = String(cfg.temperature ?? 0.2);
+    this.renderLlmProviderMetadata(spec);
+  }
+
+  renderLlmProviderMetadata(spec) {
+    const keyInput = document.getElementById('llmApiKeyInput');
+    const hintEl = document.getElementById('llmProviderHint');
+    const listEl = document.getElementById('llmModelSuggestions');
+    const presetsEl = document.getElementById('llmModelPresets');
+    const modelInput = document.getElementById('llmModelInput');
+
+    if (keyInput) keyInput.placeholder = spec.keyPlaceholder;
+    if (hintEl) hintEl.textContent = spec.helpHint;
+
+    if (listEl) {
+      listEl.innerHTML = spec.suggestedModels
+        .map((m) => `<option value="${escapeHtml(m)}"></option>`)
+        .join('');
+    }
+    if (presetsEl) {
+      presetsEl.innerHTML = '';
+      for (const m of spec.suggestedModels) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'llm-preset-btn';
+        btn.textContent = m;
+        btn.addEventListener('click', () => {
+          if (modelInput) modelInput.value = m;
+        });
+        presetsEl.appendChild(btn);
+      }
+    }
+  }
+
+  updateLlmConfigUI() {
+    const ready = isLlmConfigured(this.llmConfig);
+    const spec = LLM_PROVIDERS[this.llmConfig?.provider] || LLM_PROVIDERS.gemini;
+    const dot = document.getElementById('llmSetupDot');
+    const badge = document.getElementById('llmConfigBadge');
+    if (dot) dot.classList.toggle('ready', ready);
+    if (badge) {
+      if (ready) {
+        badge.textContent = `${spec.label} · ${this.llmConfig.model}`;
+        badge.className = 'badge up';
+      } else {
+        badge.textContent = 'LLM Not Configured';
+        badge.className = 'badge neutral';
+      }
+    }
+  }
+
+  async runLlmPrediction() {
+    if (this.llmInFlight) return;
+    const lastBar = this.visibleBars[this.visibleBars.length - 1];
+    if (!lastBar || !this.lastState) return;
+
+    const sym = this.activeTicker;
+    const bodyEl = document.getElementById('llmResultBody');
+    const askBtn = document.getElementById('askLlmBtn');
+    const runBtn = document.getElementById('llmRunBtn');
+    const panelEl = document.getElementById('llmPanel');
+
+    this.llmInFlight = true;
+    if (askBtn) askBtn.disabled = true;
+    if (runBtn) runBtn.disabled = true;
+    panelEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+    if (bodyEl) {
+      bodyEl.innerHTML = `
+        <div class="llm-loading">
+          <div class="loading-spinner" aria-hidden="true"></div>
+          <span>Requesting on-demand forecast for <strong>${escapeHtml(sym)}</strong> from <strong>${escapeHtml(this.llmConfig.model)}</strong>…</span>
+        </div>
+      `;
+    }
+
+    try {
+      const liveAnchorTime = this.getLiveAnchorTime(lastBar);
+      const specs = buildHorizonSpecs(liveAnchorTime);
+      const currentPrice = this.mode === 'live' ? (this.liveQuote?.livePrice ?? lastBar.close) : lastBar.close;
+
+      const flow = this.orderFlow.latest;
+      const ouTel = this.ouGarch.getTelemetry();
+      const hmmTel = this.hmm.getTelemetry();
+      const annVol = this.lastState.predStd * Math.sqrt(252 * 78) * 100;
+      const allEvents = this.getAllActiveEvents();
+      const pulse = evaluateEventPulseAt(lastBar.time, allEvents, this.daysToEarnings, {
+        bars: this.visibleBars,
+        barIdx: this.visibleBars.length - 1,
+        benchByTime: this.benchByTime,
+        beta: this.crossAsset.ready ? this.crossAsset.beta : 1.0,
+        recentStd: this.lastState.predStd || 0.002,
+        peadBias: this.peadProfile?.peadBias || 0,
+      });
+
+      const promptContext = {
+        symbol: sym,
+        companyName: this.companyName || sym,
+        currentPrice,
+        timestampIso: new Date(liveAnchorTime).toISOString(),
+        recentBars: this.visibleBars.slice(-18),
+        telemetry: {
+          runLen: this.lastState.expRunLen.toFixed(1),
+          cpProbPct: (this.lastState.cpProb * 100).toFixed(2),
+          annVolPct: annVol.toFixed(1),
+          relVol: flow.relVol.toFixed(2),
+          cmfPct: (flow.cmf * 100).toFixed(0),
+          vwap: flow.vwap.toFixed(2),
+          vwapDistPct: (flow.vwapDist * 100).toFixed(2),
+          pressure: flow.pressure.toFixed(2),
+          ouHalfLife: Number.isFinite(ouTel.halfLifeMin) ? `${Math.round(ouTel.halfLifeMin)}m` : 'Trending',
+          rho1: ouTel.rho1.toFixed(2),
+          hmmRegime: hmmTel.regime,
+          hmmBullPct: (hmmTel.bullProb * 100).toFixed(0),
+          benchSymbol: this.benchSymbol,
+          beta: this.crossAsset.ready ? this.crossAsset.beta.toFixed(2) : 'n/a',
+          spreadZ: this.crossAsset.ready ? this.crossAsset.spreadZ.toFixed(2) : 'n/a',
+        },
+        quantForecasts: this.lastQuantForecasts || {},
+        windowWinner: this.lastWindowWinner,
+        earnings: this.earningsInfo,
+        pead: this.peadProfile,
+        dividendInfo: this.dividendInfo,
+        events: allEvents.slice(0, 8),
+        eventPulse: pulse,
+      };
+
+      const result = await requestLlmForecast(this.llmConfig, promptContext, specs);
+      this.llmForecastByTicker.set(sym, result);
+
+      // Record on-demand LLM calls into Live Prediction Ledger so they auto-score as future bars arrive
+      const benchOriginClose = this.benchByTime.get(lastBar.time)?.close ?? null;
+      const stockBeta = this.crossAsset.ready && Number.isFinite(this.crossAsset.beta)
+        ? Math.max(0.2, Math.min(2.5, this.crossAsset.beta))
+        : 1.0;
+      const logged = this.llmLoggedCallsByTicker.get(sym) || [];
+      for (const h of specs) {
+        const item = result.forecastMap[h.key];
+        if (!item) continue;
+        const call = {
+          id: `llm-${result.generatedAt}-${h.key}`,
+          originIdx: this.visibleBars.length - 1,
+          originTime: liveAnchorTime,
+          originPrice: currentPrice,
+          benchOriginClose,
+          stockBeta,
+          horizonKey: h.key,
+          horizonLabel: h.label,
+          horizonSteps: h.steps,
+          horizonMin: Math.round(h.steps * 5),
+          targetIdx: this.visibleBars.length - 1 + Math.max(1, Math.round(h.steps)),
+          targetTime: h.targetTime,
+          resolvedIdx: null,
+          actualTime: null,
+          model: 'LLM',
+          predPrice: item.price,
+          p10Price: item.p10,
+          p50Price: item.p50,
+          p90Price: item.p90,
+          probUp: item.probUp,
+          predDir: item.direction,
+          majorityDir: this.lastQuantForecasts?.Ensemble?.[h.key]?.majorityDir || item.direction,
+          isContrarian: result.contrarianVsQuant,
+          inDeadzone: item.inDeadzone,
+          agreeCount: null,
+          totalBase: null,
+          actualPrice: null,
+          correct: null,
+          outcome: null,
+          pinballPct: null,
+          pinballBasePct: null,
+          brier: null,
+          idioEdgePct: null,
+          expired: false,
+        };
+        logged.push(call);
+        this.predictions.push(call);
+      }
+      this.llmLoggedCallsByTicker.set(sym, logged.slice(-25));
+      this.llmInFlight = false;
+
+      if (this.activeTicker === sym) {
+        this.renderLlmPanel();
+        this.renderLedger();
+        if (this.chart.lastRenderState) {
+          this.chart.render({
+            ...this.chart.lastRenderState,
+            llmForecast: result.forecastMap,
+          });
+        }
+      }
+    } catch (err) {
+      this.llmInFlight = false;
+      if (this.activeTicker === sym && bodyEl) {
+        const msg = err?.name === 'AbortError'
+          ? 'LLM request timed out (45s).'
+          : err?.message || 'LLM request failed.';
+        bodyEl.innerHTML = `
+          <div class="llm-error">
+            <span><strong>LLM Forecast Error:</strong> ${escapeHtml(msg)}</span>
+            <button type="button" class="btn ghost llm-error-setup-btn">Check LLM Setup</button>
+          </div>
+        `;
+        bodyEl.querySelector('.llm-error-setup-btn')?.addEventListener('click', () => {
+          document.getElementById('llmSetupBtn')?.click();
+        });
+      }
+    } finally {
+      this.llmInFlight = false;
+      if (askBtn) askBtn.disabled = false;
+      if (runBtn) runBtn.disabled = false;
+    }
+  }
+
+  renderLlmPanel() {
+    const bodyEl = document.getElementById('llmResultBody');
+    if (!bodyEl || this.llmInFlight) return;
+
+    const result = this.llmForecastByTicker.get(this.activeTicker);
+    if (!result) {
+      bodyEl.innerHTML = `
+        <div class="llm-empty">
+          Click <strong>✦ Predict with LLM</strong> to generate an on-demand P10/P50/P90 forecast, priced-in assessment, and written catalyst rationale for <strong>${escapeHtml(this.activeTicker)}</strong>.
+        </div>
+      `;
+      return;
+    }
+
+    const biasCls = result.bias === 'LONG' ? 'up' : result.bias === 'SHORT' ? 'down' : 'neutral';
+    const biasIcon = result.bias === 'LONG' ? '▲' : result.bias === 'SHORT' ? '▼' : '•';
+    const confPct = Math.round((result.confidence || 0.5) * 100);
+    const timeStr = new Date(result.generatedAt).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    const tokStr = result.usage?.inputTokens
+      ? ` · ${result.usage.inputTokens}→${result.usage.outputTokens ?? '?'} tok`
+      : '';
+    const contrarianHtml = result.contrarianVsQuant
+      ? '<span class="badge contrarian-tag">⚡ CONTRARIAN VS QUANT</span>'
+      : '';
+
+    const horizonCardsHtml = HORIZON_KEYS.map((hKey) => {
+      const fc = result.forecastMap?.[hKey];
+      if (!fc) return '';
+      const pctStr = `${fc.expectedPct >= 0 ? '+' : ''}${fc.expectedPct.toFixed(2)}%`;
+      const cls = fc.inDeadzone ? 'muted' : fc.expectedPct >= 0 ? 'text-up' : 'text-down';
+      return `
+        <div class="llm-h-card">
+          <div class="llm-h-top">
+            <span>${escapeHtml(fc.label)}</span>
+            <span class="${cls}">${pctStr}</span>
+          </div>
+          <div class="llm-h-price">$${fc.price.toFixed(2)}</div>
+          <div class="llm-h-sub">P(UP) ${Math.round(fc.probUp * 100)}% · P10–90 $${fc.p10.toFixed(2)}–$${fc.p90.toFixed(2)}</div>
+        </div>
+      `;
+    }).join('');
+
+    const catsHtml = (result.catalysts || [])
+      .map((c) => {
+        const impCls = /bull/i.test(c.impact) ? 'up' : /bear/i.test(c.impact) ? 'down' : 'warn';
+        return `<span class="badge ${impCls}">${escapeHtml(c.name || '')} · ${escapeHtml(c.impact || '')} (Priced-In: ${escapeHtml(c.pricedIn || '?')})</span>`;
+      })
+      .join('');
+
+    const rationaleHtml = (result.rationale || [])
+      .map((r) => `<li>${escapeHtml(r)}</li>`)
+      .join('');
+    const risksHtml = (result.risks || [])
+      .map((r) => `<li>${escapeHtml(r)}</li>`)
+      .join('');
+
+    bodyEl.innerHTML = `
+      <div class="llm-summary-bar">
+        <div class="llm-summary-badges">
+          <span class="badge ${biasCls}">${result.bias} ${biasIcon} · ${confPct}% conf</span>
+          <span class="badge info">Priced-In: ${escapeHtml(result.pricedInAssessment)}</span>
+          ${contrarianHtml}
+          <span class="badge neutral">${escapeHtml(result.model)}</span>
+        </div>
+        <span class="muted">As of ${timeStr} (Entry $${result.originPrice.toFixed(2)}) · ${(result.latencyMs / 1000).toFixed(1)}s${tokStr}</span>
+      </div>
+      ${result.summary ? `<p class="llm-thesis">${escapeHtml(result.summary)}</p>` : ''}
+      <div class="llm-horizons-grid">${horizonCardsHtml}</div>
+      ${catsHtml ? `<div class="llm-cat-list">${catsHtml}</div>` : ''}
+      <div class="llm-details-grid">
+        <div class="llm-detail-box">
+          <h4>Catalyst &amp; Quant Rationale</h4>
+          <ul class="llm-bullets">${rationaleHtml || '<li>No rationale items returned.</li>'}</ul>
+        </div>
+        <div class="llm-detail-box">
+          <h4>Key Risks &amp; Invalidation</h4>
+          <ul class="llm-bullets">${risksHtml || '<li>No risk items returned.</li>'}</ul>
+        </div>
+      </div>
+    `;
   }
 }
 
