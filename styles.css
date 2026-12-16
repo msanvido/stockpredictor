@@ -1629,12 +1629,23 @@
   }
 
   .table-scroll {
-    max-block-size: 320px;
+    flex: 1 1 0;
+    min-block-size: 320px;
+    max-block-size: none;
+    contain: size;
     overflow: auto;
     scrollbar-gutter: stable;
     scrollbar-width: thin;
     overscroll-behavior: contain;
     border-radius: var(--radius-sm);
+  }
+
+  @media (max-width: 1024px) {
+    .table-scroll {
+      flex: none;
+      contain: none;
+      max-block-size: 460px;
+    }
   }
 
   @supports not (scrollbar-color: auto) {
