@@ -159,6 +159,8 @@ export function buildForecastPrompt(ctx) {
     micro1m = null,
     conformal = null,
     liveOfi = null,
+    botStack = null,
+    pullbackBx = null,
     llmTrackRecord = null,
     debateNotes = null,
   } = ctx;
@@ -218,6 +220,14 @@ export function buildForecastPrompt(ctx) {
     ? `- Adaptive Conformal Calibration: Empirical 80% Coverage=${conformal.empiricalCoveragePct.toFixed(0)}% (${conformal.samples} scored), QuantileScale=${conformal.avgQuantileScale.toFixed(2)}x, ProbTemp=${conformal.avgTemperature.toFixed(2)}`
     : '';
 
+  const botStackBlock = botStack?.stackReady
+    ? `- 7-Indicator Bot Stack: Verdict=${botStack.enterLong ? 'ENTER LONG' : botStack.enterShort ? 'ENTER SHORT' : `WAIT (${botStack.blocker || 'filtered'})`} (${botStack.activeGatesPassed}/5 gates), McGinley(14)=$${botStack.md.toFixed(2)} (${botStack.longOK ? 'LONG' : botStack.shortOK ? 'SHORT' : 'FLAT'}), ATR(14)=$${botStack.atr.toFixed(2)} (1.5x Stop=$${(botStack.shortOK ? botStack.stopShort : botStack.stopLong).toFixed(2)}), ADX(14)=${botStack.adx.toFixed(1)} (${botStack.trendOK ? '>25 TREND' : '<=25 CHOP'}), Supertrend(10,3)=$${botStack.stLine?.toFixed(2) ?? 'n/a'} (${botStack.confirmLong ? 'BULL' : 'BEAR'}), RSI(14)=${botStack.rsi.toFixed(1)} (${botStack.momLong ? '>50' : '<50'}), BBW=${(botStack.bbw * 100).toFixed(2)}% vs SMA ${(botStack.bbwSma * 100).toFixed(2)}% (${botStack.volOK ? 'EXPANDING' : 'SQUEEZE'}), Donchian(20) L=$${botStack.donchianLow?.toFixed(2) ?? 'n/a'} / H=$${botStack.donchianHigh?.toFixed(2) ?? 'n/a'}`
+    : '';
+
+  const pullbackBlock = pullbackBx?.ready
+    ? `- Pullback vs. Falling Knife (${pullbackBx.pairing.label}): Decision=${pullbackBx.decisionLabel}, TradingBand=${pullbackBx.bandGreen ? 'GREEN' : 'RED'} (Mid=$${pullbackBx.mid.toFixed(2)}, Band=$${pullbackBx.bandLower.toFixed(2)}-$${pullbackBx.bandUpper.toFixed(2)}), ${pullbackBx.pairing.bxLabel}=${pullbackBx.bxGreen ? 'GREEN' : 'RED'} (RSI=${pullbackBx.htfRsi.toFixed(1)} vs 14-SMA=${pullbackBx.htfRsiSma.toFixed(1)}, spread=${pullbackBx.bxSpread >= 0 ? '+' : ''}${pullbackBx.bxSpread.toFixed(1)}), EqualHighTarget=$${pullbackBx.equalHighTarget.toFixed(2)}, Checklist=${pullbackBx.checklistPassed}/4`
+    : '';
+
   let feedbackSection = '';
   if (llmTrackRecord && llmTrackRecord.total >= 1) {
     const recLines = (llmTrackRecord.recent || []).slice(0, 5).map(
@@ -260,6 +270,8 @@ ${optionsBlock}
 - 2-State Gaussian HMM: ${telemetry.hmmRegime ?? 'n/a'} (P(Bull)=${telemetry.hmmBullPct ?? 'n/a'}%)
 - 2-Factor Beta (${telemetry.benchSymbol || 'QQQ'} + ${telemetry.sectorSymbol || 'XLK'} + ^VIX): MktBeta=${telemetry.beta ?? 'n/a'}, SectorBeta=${telemetry.sectorBeta ?? 'n/a'}, VIX=${telemetry.vixLevel ?? 'n/a'} (${telemetry.vixRegime || 'NORMAL'}), 2F Spread Z=${telemetry.spreadZ ?? 'n/a'}
 ${conformalBlock}
+${botStackBlock}
+${pullbackBlock}
 - Past-Window Quant Winner: ${windowWinner || 'n/a'}
 - Quant Ensemble Forecasts:
 ${quantLines.join('\n') || 'None'}

@@ -12,7 +12,9 @@ import {
   evaluateDirectionalOutcome,
   enrichModelQuantiles,
   buildEnsembleForecast,
-} from './models.js?v=20261216a';
+} from './models.js?v=20261220a';
+import { BotStackModel } from './botstack.js?v=20261220a';
+import { PullbackBXEngine } from './pullback.js?v=20261220b';
 import {
   sharpeRatio,
   sharpeTStat,
@@ -60,9 +62,9 @@ import {
   isLlmConfigured,
   buildForecastPrompt,
   requestLlmForecast,
-} from './llm.js?v=20261216a';
-import { HELP_TOPICS, buildHorizonHelp } from './help.js?v=20261216a';
-import { StockForecastChart } from './chart.js?v=20261216a';
+} from './llm.js?v=20261220b';
+import { HELP_TOPICS, buildHorizonHelp } from './help.js?v=20261220b';
+import { StockForecastChart } from './chart.js?v=20261220b';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -119,6 +121,7 @@ const MODEL_COLORS = {
   'OU-GARCH': 'ougarch',
   RegimeHMM: 'hmm',
   MarketBeta: 'mbeta',
+  BotStack: 'botstack',
   'EMA+Vol': 'ema',
   'AR(1)': 'ar1',
   LLM: 'llm',
@@ -157,6 +160,10 @@ class StockPredictorApp {
     this.ouGarch = new OUGarchModel();
     this.hmm = new RegimeHMMModel();
     this.crossAsset = new CrossAssetModel();
+    this.botStack = new BotStackModel();
+    this.botEquity = 10_000;
+    this.pbPairing = '5m_15m';
+    this.pullbackBx = new PullbackBXEngine(this.pbPairing);
     this.weighter = new HorizonAdaptiveWeighter(HORIZON_KEYS);
 
     this.benchSymbol = 'QQQ';
@@ -473,6 +480,36 @@ class StockPredictorApp {
     }
 
     // Interactive chart legend toggles
+    const syncBotOverlayUI = (visible) => {
+      const legendBtn = document.querySelector('#chartLegend [data-series="botOverlay"]');
+      if (legendBtn) {
+        legendBtn.classList.toggle('active', visible);
+        legendBtn.setAttribute('aria-pressed', String(visible));
+      }
+      const panelBtn = document.getElementById('toggleBotOverlayBtn');
+      if (panelBtn) {
+        panelBtn.setAttribute('aria-pressed', String(visible));
+        panelBtn.classList.toggle('primary', visible);
+        panelBtn.classList.toggle('ghost', !visible);
+        panelBtn.textContent = visible ? 'Hide on Chart' : 'Show on Chart';
+      }
+    };
+
+    const syncPbBandUI = (visible) => {
+      const legendBtn = document.querySelector('#chartLegend [data-series="pullbackBand"]');
+      if (legendBtn) {
+        legendBtn.classList.toggle('active', visible);
+        legendBtn.setAttribute('aria-pressed', String(visible));
+      }
+      const panelBtn = document.getElementById('togglePbBandBtn');
+      if (panelBtn) {
+        panelBtn.setAttribute('aria-pressed', String(visible));
+        panelBtn.classList.toggle('primary', visible);
+        panelBtn.classList.toggle('ghost', !visible);
+        panelBtn.textContent = visible ? 'Hide Band on Chart' : 'Show Band on Chart';
+      }
+    };
+
     const legend = document.getElementById('chartLegend');
     if (legend) {
       legend.addEventListener('click', (e) => {
@@ -482,6 +519,55 @@ class StockPredictorApp {
         const visible = this.chart.toggleSeries(seriesKey);
         btn.classList.toggle('active', visible);
         btn.setAttribute('aria-pressed', String(visible));
+        if (seriesKey === 'botOverlay') syncBotOverlayUI(visible);
+        if (seriesKey === 'pullbackBand') syncPbBandUI(visible);
+      });
+    }
+
+    const toggleBotOverlayBtn = document.getElementById('toggleBotOverlayBtn');
+    if (toggleBotOverlayBtn) {
+      toggleBotOverlayBtn.addEventListener('click', () => {
+        const visible = this.chart.toggleSeries('botOverlay');
+        syncBotOverlayUI(visible);
+      });
+    }
+
+    const togglePbBandBtn = document.getElementById('togglePbBandBtn');
+    if (togglePbBandBtn) {
+      togglePbBandBtn.addEventListener('click', () => {
+        const visible = this.chart.toggleSeries('pullbackBand');
+        syncPbBandUI(visible);
+      });
+    }
+
+    const pbPairingSelect = document.getElementById('pbPairingSelect');
+    if (pbPairingSelect) {
+      pbPairingSelect.addEventListener('change', (e) => {
+        const pairing = e.target.value;
+        if (!pairing || pairing === this.pbPairing) return;
+        this.pbPairing = pairing;
+        this.pullbackBx = new PullbackBXEngine(this.pbPairing);
+        for (const b of this.visibleBars) {
+          this.pullbackBx.update(b);
+        }
+        this.renderPullbackBxPanel();
+        if (this.chart.lastRenderState) {
+          this.chart.render({
+            ...this.chart.lastRenderState,
+            pullbackHistory: this.pullbackBx.history,
+          });
+        }
+      });
+    }
+
+    const botEquitySelect = document.getElementById('botEquitySelect');
+    if (botEquitySelect) {
+      botEquitySelect.addEventListener('change', (e) => {
+        const val = Number(e.target.value);
+        if (Number.isFinite(val) && val > 0) {
+          this.botEquity = val;
+          this.renderBotStackPanel();
+        }
       });
     }
 
@@ -828,6 +914,8 @@ class StockPredictorApp {
     this.ouGarch = new OUGarchModel();
     this.hmm = new RegimeHMMModel();
     this.crossAsset = new CrossAssetModel();
+    this.botStack = new BotStackModel();
+    this.pullbackBx = new PullbackBXEngine(this.pbPairing);
     this.weighter = new HorizonAdaptiveWeighter(HORIZON_KEYS);
     this.todProfile = new TimeOfDayProfile();
     this.calibrator = new AdaptiveConformalCalibrator(HORIZON_KEYS);
@@ -909,6 +997,8 @@ class StockPredictorApp {
       const liveOfiVal = isFinalBar && this.liveOfiSnapshot?.connected ? this.liveOfiSnapshot.ofi : null;
       const flow = this.orderFlow.update(bar, todRelVol, liveOfiVal);
       this.ema.update(bar.close, this.volumeAdaptive ? flow.relVol : 1.0);
+      this.botStack.update(bar, this.botEquity);
+      this.pullbackBx.update(bar);
       const benchBar = this.benchByTime.get(bar.time);
       const sectorBar = this.sectorByTime.get(bar.time);
       const vixBar = this.vixByTime.get(bar.time);
@@ -1079,7 +1169,8 @@ class StockPredictorApp {
     const mbetaFc = useMarketBeta
       ? enrichModelQuantiles(bar.close, this.crossAsset.forecast(bar.close, specs, predStd), predStd)
       : null;
-    const weightsByHorizon = this.weighter.getAllWeights(this.volumeAdaptive, useMarketBeta);
+    const botStackFc = enrichModelQuantiles(bar.close, this.botStack.forecast(bar.close, specs, predStd), predStd);
+    const weightsByHorizon = this.weighter.getAllWeights(this.volumeAdaptive, useMarketBeta, true);
 
     const ensInputs = {
       BOCPD: bFc,
@@ -1087,6 +1178,7 @@ class StockPredictorApp {
       'OU-GARCH': ougFc,
       RegimeHMM: hmmFc,
       ...(mbetaFc ? { MarketBeta: mbetaFc } : {}),
+      BotStack: botStackFc,
       'EMA+Vol': eFc,
       'AR(1)': aFc,
     };
@@ -1106,6 +1198,7 @@ class StockPredictorApp {
       'OU-GARCH': ougFc,
       RegimeHMM: hmmFc,
       ...(mbetaFc ? { MarketBeta: mbetaFc } : {}),
+      BotStack: botStackFc,
       'EMA+Vol': eFc,
       'AR(1)': aFc,
       Ensemble: ensFc,
@@ -1364,6 +1457,8 @@ class StockPredictorApp {
 
     const flow = this.orderFlow.update(nextBar);
     this.ema.update(nextBar.close, this.volumeAdaptive ? flow.relVol : 1.0);
+    this.botStack.update(nextBar, this.botEquity);
+    this.pullbackBx.update(nextBar);
     const logRet = Math.log(nextBar.close / prevBar.close);
     const evPulse = evaluateEventPulseAt(nextBar.time, this.getAllActiveEvents(), this.daysToEarnings, {
       bars: this.visibleBars,
@@ -1489,7 +1584,8 @@ class StockPredictorApp {
     const marketBetaFc = useMarketBeta
       ? enrichModelQuantiles(lastBar.close, this.crossAsset.forecast(lastBar.close, specs, latestState.predStd), latestState.predStd)
       : null;
-    const weightsByHorizon = this.weighter.getAllWeights(this.volumeAdaptive, useMarketBeta);
+    const botStackFc = enrichModelQuantiles(lastBar.close, this.botStack.forecast(lastBar.close, specs, latestState.predStd), latestState.predStd);
+    const weightsByHorizon = this.weighter.getAllWeights(this.volumeAdaptive, useMarketBeta, true);
     const activeHorizonWeights = weightsByHorizon[this.errorHorizonKey] || weightsByHorizon['15m'];
 
     this.lastMicro1m = extractMicrostructure1m(this.oneMinBars, liveAnchorTime);
@@ -1509,6 +1605,7 @@ class StockPredictorApp {
         'OU-GARCH': ouGarchFc,
         RegimeHMM: hmmFc,
         ...(marketBetaFc ? { MarketBeta: marketBetaFc } : {}),
+        BotStack: botStackFc,
         'EMA+Vol': emaFc,
         'AR(1)': ar1Fc,
       },
@@ -1660,6 +1757,7 @@ class StockPredictorApp {
       const oug = ouGarchFc[h.key];
       const hmm = hmmFc[h.key];
       const mb = marketBetaFc?.[h.key];
+      const bs = botStackFc?.[h.key];
       if (!ens || !boc) continue;
 
       const isUp = ens.direction === 'UP';
@@ -1677,6 +1775,7 @@ class StockPredictorApp {
         oug?.direction,
         hmm?.direction,
         mb?.direction,
+        bs?.direction,
         ema?.direction,
         ar1?.direction,
       ].filter(Boolean);
@@ -1797,6 +1896,7 @@ class StockPredictorApp {
       'OU-GARCH': ouGarchFc,
       RegimeHMM: hmmFc,
       ...(marketBetaFc ? { MarketBeta: marketBetaFc } : {}),
+      BotStack: botStackFc,
       'EMA+Vol': emaFc,
       'AR(1)': ar1Fc,
     };
@@ -1820,6 +1920,12 @@ class StockPredictorApp {
     // Update Options GEX, TOD/1m Microstructure, 2-Factor VIX, Conformal ACI & L1 OFI Strip
     this.renderEdgeDiagnostics(latestState);
 
+    // Update 7-Indicator Trading Bot Stack & Causal Backtest Panel
+    this.renderBotStackPanel();
+
+    // Update Pullback vs. Falling Knife (BX + Market Structure) Panel
+    this.renderPullbackBxPanel();
+
     // Accuracy Scorecard, Live Ledger, LLM Panel & News/Catalysts Feed
     this.renderScorecard(activeHorizonWeights, windowWinnerModel);
     this.renderLedger();
@@ -1838,6 +1944,9 @@ class StockPredictorApp {
       ouGarchForecast: ouGarchFc,
       hmmForecast: hmmFc,
       marketBetaForecast: marketBetaFc,
+      botStackForecast: botStackFc,
+      botStackHistory: this.botStack.history,
+      pullbackHistory: this.pullbackBx.history,
       ensembleForecast: ensembleFc,
       llmForecast: activeLlm?.forecastMap || null,
       regimeShiftIndices: this.regimeShiftIndices,
@@ -1901,6 +2010,7 @@ class StockPredictorApp {
       'OU-GARCH',
       'RegimeHMM',
       ...(allForecasts.MarketBeta ? ['MarketBeta'] : []),
+      'BotStack',
       'EMA+Vol',
       'AR(1)',
     ];
@@ -2290,7 +2400,7 @@ class StockPredictorApp {
     if (weightHdr) {
       weightHdr.textContent = `Weight (${HORIZON_LABELS[this.errorHorizonKey] || this.errorHorizonKey})`;
     }
-    const models = ['Ensemble', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'MarketBeta', 'EMA+Vol', 'AR(1)'];
+    const models = ['Ensemble', 'BOCPD', 'OrderFlow', 'OU-GARCH', 'RegimeHMM', 'MarketBeta', 'BotStack', 'EMA+Vol', 'AR(1)'];
 
     const stats = models.map((m) => {
       let totalCorrect = 0;
@@ -2389,6 +2499,7 @@ class StockPredictorApp {
         'OU-GARCH': 'model_ougarch',
         RegimeHMM: 'model_hmm',
         MarketBeta: 'model_marketbeta',
+        BotStack: 'model_botstack',
         'EMA+Vol': 'model_ema',
         'AR(1)': 'model_ar1',
       };
@@ -3426,6 +3537,8 @@ class StockPredictorApp {
       micro1m: this.lastMicro1m,
       conformal: this.calibrator.getSummary(),
       liveOfi: this.liveOfiSnapshot,
+      botStack: this.botStack.latest,
+      pullbackBx: this.pullbackBx.latest,
       llmTrackRecord: this.computeLlmTrackRecord(),
     };
   }
@@ -3720,6 +3833,437 @@ class StockPredictorApp {
         }
       })
       .catch(() => {});
+  }
+
+  renderBotStackPanel() {
+    const s = this.botStack.latest;
+    const verdictBadge = document.getElementById('botStackVerdictBadge');
+    const gatesBadge = document.getElementById('botStackGatesBadge');
+    if (!verdictBadge || !s) return;
+
+    const equity = this.botEquity || 10_000;
+    const suite = this.botStack.runAblationSuite(equity);
+    const bt = suite.full;
+    const openPos = bt.openPosition;
+
+    // Top Verdict & Gates badge
+    if (!s.stackReady) {
+      verdictBadge.textContent = 'Warming Up';
+      verdictBadge.className = 'badge neutral';
+    } else if (openPos) {
+      const pnlSign = openPos.retPct >= 0 ? '+' : '';
+      verdictBadge.textContent = `IN ${openPos.side} (${pnlSign}${openPos.retPct.toFixed(2)}%)`;
+      verdictBadge.className = `badge ${openPos.side === 'LONG' ? 'up' : 'down'}`;
+    } else if (s.enterLong) {
+      verdictBadge.textContent = 'ENTER LONG ▲';
+      verdictBadge.className = 'badge up';
+    } else if (s.enterShort) {
+      verdictBadge.textContent = 'ENTER SHORT ▼';
+      verdictBadge.className = 'badge down';
+    } else {
+      verdictBadge.textContent = `WAIT · ${s.blocker || 'Filtered'}`;
+      verdictBadge.className = 'badge warn';
+    }
+
+    if (gatesBadge) {
+      gatesBadge.textContent = `${s.activeGatesPassed}/5 Entry Gates`;
+      gatesBadge.className = `badge ${s.activeGatesPassed === 5 ? (s.enterShort ? 'down' : 'up') : 'neutral'}`;
+    }
+
+    const setCardState = (id, state) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.classList.remove('is-pass', 'is-short', 'is-block');
+      if (state) el.classList.add(state);
+    };
+
+    // 01. McGinley Dynamic (14)
+    const mdBadge = document.getElementById('botMcGinleyBadge');
+    const mdVal = document.getElementById('botMcGinleyVal');
+    const mdFoot = document.getElementById('botMcGinleyFoot');
+    if (mdVal && mdBadge && mdFoot) {
+      const slopeArrow = s.md > s.prevMd ? '↑' : s.md < s.prevMd ? '↓' : '→';
+      mdVal.textContent = `$${s.md.toFixed(2)} ${slopeArrow}`;
+      if (s.longOK) {
+        mdBadge.textContent = 'LONG ONLY';
+        mdBadge.className = 'badge up';
+        setCardState('botCardMcGinley', 'is-pass');
+      } else if (s.shortOK) {
+        mdBadge.textContent = 'SHORT ONLY';
+        mdBadge.className = 'badge down';
+        setCardState('botCardMcGinley', 'is-short');
+      } else {
+        mdBadge.textContent = 'FLAT · MIXED';
+        mdBadge.className = 'badge warn';
+        setCardState('botCardMcGinley', 'is-block');
+      }
+      const distPct = ((s.close / Math.max(s.md, 1e-6)) - 1) * 100;
+      mdFoot.textContent = `Price ${distPct >= 0 ? '+' : ''}${distPct.toFixed(2)}% vs MD · EMA14 $${s.ema14.toFixed(2)}`;
+    }
+
+    // 02. ATR (14) Stop & 1% Risk Sizing
+    const atrBadge = document.getElementById('botAtrBadge');
+    const atrVal = document.getElementById('botAtrVal');
+    const atrFoot = document.getElementById('botAtrFoot');
+    if (atrVal && atrBadge && atrFoot) {
+      const riskDollars = equity * 0.01;
+      const stopDist = Math.max(s.stopDist, 1e-4);
+      const qty = riskDollars / stopDist;
+      const stopPrice = s.shortOK ? s.stopShort : s.stopLong;
+      const sideTag = s.shortOK ? 'Short' : 'Long';
+      atrVal.textContent = `$${s.atr.toFixed(2)} (${s.atrPct.toFixed(2)}%)`;
+      atrBadge.textContent = `1.5× = $${s.stopDist.toFixed(2)}`;
+      atrBadge.className = 'badge info';
+      atrFoot.textContent = `${sideTag} Stop $${stopPrice.toFixed(2)} · Size ${qty >= 10 ? Math.floor(qty) : qty.toFixed(1)} shs ($${riskDollars.toFixed(0)} risk)`;
+    }
+
+    // 03. ADX (14) > 25 Trend Strength
+    const adxBadge = document.getElementById('botAdxBadge');
+    const adxVal = document.getElementById('botAdxVal');
+    const adxBar = document.getElementById('botAdxBar');
+    const adxFoot = document.getElementById('botAdxFoot');
+    if (adxVal && adxBadge && adxBar && adxFoot) {
+      adxVal.textContent = s.adxReady ? s.adx.toFixed(1) : `${s.adx.toFixed(1)} (warm)`;
+      const pct = Math.min(100, Math.max(2, (s.adx / 60) * 100));
+      adxBar.style.width = `${pct.toFixed(1)}%`;
+      if (s.trendOK) {
+        adxBadge.textContent = 'TREND >25';
+        adxBadge.className = 'badge up';
+        adxBar.className = 'bot-ind-meter-fill up';
+        setCardState('botCardAdx', 'is-pass');
+      } else {
+        adxBadge.textContent = 'CHOP ≤25';
+        adxBadge.className = 'badge warn';
+        adxBar.className = 'bot-ind-meter-fill warn';
+        setCardState('botCardAdx', 'is-block');
+      }
+      adxFoot.textContent = `+DI ${s.diPlus.toFixed(1)} · −DI ${s.diMinus.toFixed(1)} · ${s.trendOK ? 'Signals allowed' : 'Bot sits out'}`;
+    }
+
+    // 04. Supertrend (10, 3) Direction Confirmation
+    const stBadge = document.getElementById('botStBadge');
+    const stVal = document.getElementById('botStVal');
+    const stFoot = document.getElementById('botStFoot');
+    if (stVal && stBadge && stFoot) {
+      stVal.textContent = Number.isFinite(s.stLine) ? `$${s.stLine.toFixed(2)}` : '—';
+      const agrees = (s.longOK && s.confirmLong) || (s.shortOK && s.confirmShort);
+      if (s.confirmLong) {
+        stBadge.textContent = agrees ? 'BULL ✓' : 'BULL';
+        stBadge.className = 'badge up';
+        setCardState('botCardSupertrend', agrees ? 'is-pass' : null);
+      } else if (s.confirmShort) {
+        stBadge.textContent = agrees ? 'BEAR ✓' : 'BEAR';
+        stBadge.className = 'badge down';
+        setCardState('botCardSupertrend', agrees ? 'is-short' : null);
+      } else {
+        stBadge.textContent = 'WARM';
+        stBadge.className = 'badge neutral';
+        setCardState('botCardSupertrend', null);
+      }
+      stFoot.textContent = !s.stReady
+        ? 'Warming up ATR(10) band'
+        : agrees
+        ? 'Agrees with McGinley baseline'
+        : s.biasSide === 'FLAT'
+        ? `Price ${s.confirmLong ? 'above' : 'below'} band · Baseline flat`
+        : 'Disagrees with baseline (blocks entry)';
+    }
+
+    // 05. RSI (14) Midline 50 Momentum Confirmation
+    const rsiBadge = document.getElementById('botRsiBadge');
+    const rsiVal = document.getElementById('botRsiVal');
+    const rsiBar = document.getElementById('botRsiBar');
+    const rsiFoot = document.getElementById('botRsiFoot');
+    if (rsiVal && rsiBadge && rsiBar && rsiFoot) {
+      rsiVal.textContent = s.rsiReady ? s.rsi.toFixed(1) : '—';
+      rsiBar.style.width = `${Math.min(100, Math.max(0, s.rsi)).toFixed(1)}%`;
+      if (s.momLong) {
+        rsiBadge.textContent = '>50 LONG';
+        rsiBadge.className = 'badge up';
+        rsiBar.className = 'bot-ind-meter-fill up';
+        setCardState('botCardRsi', s.longOK ? 'is-pass' : null);
+      } else if (s.momShort) {
+        rsiBadge.textContent = '<50 SHORT';
+        rsiBadge.className = 'badge down';
+        rsiBar.className = 'bot-ind-meter-fill down';
+        setCardState('botCardRsi', s.shortOK ? 'is-short' : null);
+      } else {
+        rsiBadge.textContent = '50 FLAT';
+        rsiBadge.className = 'badge neutral';
+        rsiBar.className = 'bot-ind-meter-fill';
+        setCardState('botCardRsi', null);
+      }
+      const obNote = s.rsi >= 70 ? 'RSI ≥70 = strong trend (hold)' : s.rsi <= 30 ? 'RSI ≤30 = strong sell trend' : 'No 70/30 exits anywhere';
+      rsiFoot.textContent = obNote;
+    }
+
+    // 06. Bollinger Band Width (20, 2) Volatility Filter
+    const bbwBadge = document.getElementById('botBbwBadge');
+    const bbwVal = document.getElementById('botBbwVal');
+    const bbwFoot = document.getElementById('botBbwFoot');
+    if (bbwVal && bbwBadge && bbwFoot) {
+      const bbwPct = s.bbw * 100;
+      const smaPct = s.bbwSma * 100;
+      bbwVal.textContent = s.bbwReady ? `${bbwPct.toFixed(2)}%` : '—';
+      if (s.volOK) {
+        bbwBadge.textContent = 'EXPANDING';
+        bbwBadge.className = 'badge up';
+        setCardState('botCardBbw', 'is-pass');
+      } else {
+        bbwBadge.textContent = s.bbwReady ? 'SQUEEZE' : 'WARM';
+        bbwBadge.className = s.bbwReady ? 'badge warn' : 'badge neutral';
+        setCardState('botCardBbw', s.bbwReady ? 'is-block' : null);
+      }
+      bbwFoot.textContent = `20-bar SMA ${smaPct.toFixed(2)}% (${s.bbwRatio.toFixed(2)}×) · ${s.volOK ? 'Entries OK' : 'Sit out'}`;
+    }
+
+    // 07. Donchian Channel (20) Mechanical Exit
+    const donBadge = document.getElementById('botDonchianBadge');
+    const donVal = document.getElementById('botDonchianVal');
+    const donFoot = document.getElementById('botDonchianFoot');
+    if (donVal && donBadge && donFoot) {
+      if (s.donchianReady && Number.isFinite(s.donchianLow) && Number.isFinite(s.donchianHigh)) {
+        donVal.textContent = `$${s.donchianLow.toFixed(2)} – $${s.donchianHigh.toFixed(2)}`;
+        if (s.exitLong) {
+          donBadge.textContent = 'EXIT LONG';
+          donBadge.className = 'badge down';
+          setCardState('botCardDonchian', 'is-short');
+        } else if (s.exitShort) {
+          donBadge.textContent = 'EXIT SHORT';
+          donBadge.className = 'badge up';
+          setCardState('botCardDonchian', 'is-pass');
+        } else {
+          donBadge.textContent = 'HOLD TREND';
+          donBadge.className = 'badge info';
+          setCardState('botCardDonchian', null);
+        }
+        donFoot.textContent = `Long exit < $${s.donchianLow.toFixed(2)} · Short exit > $${s.donchianHigh.toFixed(2)}`;
+      } else {
+        donVal.textContent = '—';
+        donBadge.textContent = 'WARM';
+        donBadge.className = 'badge neutral';
+        donFoot.textContent = 'Building 20-bar shifted [1] channel';
+      }
+    }
+
+    // Causal Backtest Summary Strip
+    const fmtPf = (pf) => (pf === null ? '—' : !Number.isFinite(pf) ? '∞' : pf.toFixed(2));
+    const fmtPct = (v, signed = true) =>
+      v === null || !Number.isFinite(v) ? '—' : `${signed && v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
+
+    document.getElementById('botBtTrades').textContent = `${bt.tradeCount} closed${openPos ? ' + 1 open' : ''}`;
+    document.getElementById('botBtWinRate').innerHTML =
+      bt.winRatePct !== null
+        ? `<span class="${bt.winRatePct >= 45 ? 'text-up' : 'text-down'}">${bt.winRatePct.toFixed(1)}%</span> <span class="muted">(${bt.wins}W/${bt.losses}L)</span>`
+        : '<span class="muted">No closed trades</span>';
+    document.getElementById('botBtPf').innerHTML =
+      bt.profitFactor !== null
+        ? `<span class="${bt.profitFactor >= 1.2 ? 'text-up' : bt.profitFactor >= 1 ? '' : 'text-down'}">${fmtPf(bt.profitFactor)}</span>`
+        : '<span class="muted">—</span>';
+    document.getElementById('botBtMaxDd').textContent = `-${bt.maxDrawdownPct.toFixed(2)}%`;
+    document.getElementById('botBtAvgWl').textContent =
+      bt.avgWinPct !== null || bt.avgLossPct !== null
+        ? `${fmtPct(bt.avgWinPct)} / ${fmtPct(bt.avgLossPct)}`
+        : '—';
+    document.getElementById('botBtNetRet').innerHTML = `<span class="${bt.netReturnPct >= 0 ? 'text-up' : 'text-down'}">${fmtPct(bt.netReturnPct)}</span> <span class="muted">($${bt.totalFeesDollar.toFixed(0)} fees)</span>`;
+
+    // Ablation Comparison Table
+    const tbody = document.getElementById('botAblationBody');
+    if (tbody) {
+      const rows = [
+        { label: 'Full 7-Indicator Stack (McGinley + ADX>25 + ST + RSI 50 + BBW + ATR/Donchian)', res: suite.full, primary: true },
+        { label: 'EMA(14) Baseline (replacing McGinley Dynamic 14)', res: suite.emaBaseline, primary: false },
+        { label: 'Without ADX(14) > 25 Chop Filter', res: suite.noAdx, primary: false },
+        { label: 'Without Supertrend(10, 3) Confirmation', res: suite.noSupertrend, primary: false },
+        { label: 'Without Bollinger Band Width(20, 2) Vol Filter', res: suite.noBbw, primary: false },
+      ];
+      tbody.innerHTML = rows
+        .map(({ label, res, primary }) => {
+          const pfCls = res.profitFactor === null ? 'muted' : res.profitFactor >= 1.2 ? 'text-up' : res.profitFactor < 1 ? 'text-down' : '';
+          const retCls = res.netReturnPct > 0 ? 'text-up' : res.netReturnPct < 0 ? 'text-down' : 'muted';
+          const wrStr = res.winRatePct !== null ? `${res.winRatePct.toFixed(1)}%` : '—';
+          return `<tr class="${primary ? 'is-primary-stack' : ''}">
+            <td>${primary ? '<span class="badge up" style="margin-inline-end:6px;">STACK</span>' : ''}${escapeHtml(label)}</td>
+            <td>${res.tradeCount}${res.openPosition ? ' <span class="muted">(+1)</span>' : ''}</td>
+            <td>${wrStr}</td>
+            <td class="${pfCls}">${fmtPf(res.profitFactor)}</td>
+            <td>-${res.maxDrawdownPct.toFixed(2)}%</td>
+            <td>$${res.totalFeesDollar.toFixed(2)} <span class="muted">(${res.totalFeesPct.toFixed(2)}%)</span></td>
+            <td class="${retCls}">${fmtPct(res.netReturnPct)}</td>
+          </tr>`;
+        })
+        .join('');
+    }
+  }
+
+  renderPullbackBxPanel() {
+    const s = this.pullbackBx.latest;
+    const decBadge = document.getElementById('pbDecisionBadge');
+    if (!decBadge || !s) return;
+
+    decBadge.textContent = s.decisionLabel;
+    decBadge.className = `badge ${s.badgeTone}`;
+
+    const setCardState = (id, state) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.classList.remove('is-pass', 'is-short', 'is-block');
+      if (state) el.classList.add(state);
+    };
+
+    // 01. Market Structure & Trading Band
+    const bandTitle = document.getElementById('pbBandTitle');
+    const bandBadge = document.getElementById('pbBandBadge');
+    const bandMidVal = document.getElementById('pbBandMidVal');
+    const bandFoot = document.getElementById('pbBandFoot');
+    if (bandTitle) bandTitle.textContent = `${s.pairing.bandLabel} · Middle Line`;
+    if (bandMidVal && bandBadge && bandFoot) {
+      bandMidVal.textContent = `$${s.mid.toFixed(2)}`;
+      if (s.bandGreen) {
+        bandBadge.textContent = s.atMiddleLine ? 'GREEN · AT MID' : s.isExtended ? 'GREEN · EXTENDED' : 'GREEN BAND';
+        bandBadge.className = 'badge up';
+        setCardState('pbBandCard', 'is-pass');
+      } else {
+        bandBadge.textContent = s.structureBroken ? 'RED · BREAK' : 'RED BAND';
+        bandBadge.className = 'badge down';
+        setCardState('pbBandCard', 'is-short');
+      }
+      const distPct = ((s.close / Math.max(s.mid, 1e-6)) - 1) * 100;
+      const locNote = s.atMiddleLine
+        ? 'Testing middle line'
+        : s.isExtended
+        ? `Extended +${distPct.toFixed(2)}% above mid`
+        : `${distPct >= 0 ? '+' : ''}${distPct.toFixed(2)}% vs mid`;
+      bandFoot.textContent = `Band $${s.bandLower.toFixed(2)}–$${s.bandUpper.toFixed(2)} · ${locNote}`;
+    }
+
+    // 02. Multi-Timeframe BX (One Level Up)
+    const bxTitle = document.getElementById('pbBxTitle');
+    const bxBadge = document.getElementById('pbBxBadge');
+    const bxVal = document.getElementById('pbBxVal');
+    const bxFoot = document.getElementById('pbBxFoot');
+    const bxHistEl = document.getElementById('pbBxHistogram');
+    if (bxTitle) bxTitle.textContent = `${s.pairing.bxLabel} (RSI vs 14-SMA)`;
+    if (bxVal && bxBadge && bxFoot) {
+      const spSign = s.bxSpread >= 0 ? '+' : '';
+      bxVal.textContent = s.bxReady ? `${spSign}${s.bxSpread.toFixed(1)} pts` : 'Warming up';
+      if (!s.bxReady) {
+        bxBadge.textContent = 'WARM';
+        bxBadge.className = 'badge neutral';
+        setCardState('pbBxCard', null);
+      } else if (s.bxGreen) {
+        bxBadge.textContent = 'GREEN · BUYERS';
+        bxBadge.className = 'badge up';
+        setCardState('pbBxCard', 'is-pass');
+      } else {
+        bxBadge.textContent = 'RED · SELLERS';
+        bxBadge.className = 'badge down';
+        setCardState('pbBxCard', s.atMiddleLine && s.bandGreen ? 'is-block' : 'is-short');
+      }
+      bxFoot.textContent = `HTF RSI ${s.htfRsi.toFixed(1)} vs 14-SMA ${s.htfRsiSma.toFixed(1)} · ${s.activeTrade ? 'In trade: ignore red BX' : 'Entry filter only'}`;
+    }
+    if (bxHistEl) {
+      const bars = this.pullbackBx.getBxHistogram(24);
+      const maxAbs = Math.max(8, ...bars.map((b) => Math.abs(b.spread || 0)));
+      bxHistEl.innerHTML = bars
+        .map((b) => {
+          const pct = Math.max(8, Math.min(48, (Math.abs(b.spread || 0) / maxAbs) * 48));
+          const cls = `pb-bx-bar ${b.bxGreen ? 'is-green' : 'is-red'}${b.live ? ' is-live' : ''}`;
+          const tip = `${s.pairing.bxLabel}: RSI ${b.rsi.toFixed(1)} vs SMA ${b.rsiSma.toFixed(1)} (${b.spread >= 0 ? '+' : ''}${b.spread.toFixed(1)})`;
+          return `<div class="pb-bx-bar-col" title="${escapeHtml(tip)}"><span class="${cls}" style="block-size: ${pct.toFixed(1)}%"></span></div>`;
+        })
+        .join('');
+    }
+
+    // 03. Decision Matrix Action, Target & Stop
+    const actHead = document.getElementById('pbActionHeadline');
+    const actExp = document.getElementById('pbActionExplain');
+    const limEl = document.getElementById('pbLimitLevel');
+    const tgtEl = document.getElementById('pbTargetLevel');
+    const stpEl = document.getElementById('pbStopRule');
+    const chkBadge = document.getElementById('pbChecklistBadge');
+    if (actHead) actHead.textContent = s.decisionLabel;
+    if (actExp) actExp.textContent = s.decisionAction;
+    if (limEl) limEl.textContent = `$${s.mid.toFixed(2)}`;
+    if (tgtEl) tgtEl.textContent = `$${(s.activeTrade?.targetPrice ?? s.equalHighTarget).toFixed(2)}`;
+    if (stpEl) stpEl.textContent = `${s.pairing.bandLabel} closes red (< $${s.bandLower.toFixed(2)})`;
+    if (chkBadge) {
+      chkBadge.textContent = `${s.checklistPassed}/4 Ready`;
+      chkBadge.className = `badge ${s.checklistPassed === 4 ? 'up' : s.decision === 'SKIP_KNIFE' ? 'warn' : 'neutral'}`;
+    }
+    setCardState(
+      'pbPlanCard',
+      s.decision === 'CONDITIONS_MET' ? 'is-pass' : s.decision === 'SKIP_KNIFE' ? 'is-block' : s.decision === 'NO_SETUP' ? 'is-short' : null
+    );
+
+    // 04. Pre-Entry 4-Point Checklist
+    const setChk = (id, checked, text) => {
+      const li = document.getElementById(id);
+      if (!li) return;
+      li.classList.toggle('is-checked', Boolean(checked));
+      li.innerHTML = `<span class="pb-chk-box">${checked ? '☑' : '☐'}</span> ${escapeHtml(text)}`;
+    };
+    setChk('pbChkBand', s.checklist.bandGreen, `${s.pairing.bandLabel} is green`);
+    setChk('pbChkBx', s.checklist.htfBxGreen, `${s.pairing.bxLabel} (1 level up) is green`);
+    setChk('pbChkMid', s.checklist.limitAtMiddle, `Price at middle line ($${s.mid.toFixed(2)})`);
+    setChk('pbChkPlan', s.checklist.targetAndStopSet, `Target $${s.equalHighTarget.toFixed(2)} & red-band stop set`);
+
+    const guardEl = document.getElementById('pbMistakeGuard');
+    if (guardEl) {
+      if (s.decision === 'DONT_CHASE') {
+        guardEl.textContent = 'Mistake #1 Guard: Don’t buy green away from middle line';
+      } else if (s.activeTrade?.bxTurnedRedInTrade) {
+        guardEl.textContent = 'Mistake #2 Guard: BX turned red mid-trade — hold the plan';
+      } else if (s.decision === 'SKIP_KNIFE') {
+        guardEl.textContent = 'Falling Knife Filter: Discount without buyers — skipped';
+      } else {
+        guardEl.textContent = `Pairing: ${s.pairing.label} (Swing ref: Daily→Weekly, Weekly→Monthly)`;
+      }
+    }
+
+    // Playbook Causal Backtest Table (Qualified Pullbacks vs Skipped Falling Knives vs Mistake #2)
+    const tbody = document.getElementById('pbBacktestBody');
+    if (tbody) {
+      const bt = this.pullbackBx.runPlaybookBacktest();
+      const fmtPct = (v) => (v === null || !Number.isFinite(v) ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`);
+      const rows = [
+        {
+          label: `Qualified Pullbacks (Green ${s.pairing.bandLabel} + Mid Test + Green ${s.pairing.bxLabel})`,
+          tag: '<span class="badge up" style="margin-inline-end:6px;">PLAYBOOK</span>',
+          res: bt.qualified,
+          cls: 'is-primary-stack',
+        },
+        {
+          label: `Skipped Falling Knives (Green ${s.pairing.bandLabel} + Mid Test, Red ${s.pairing.bxLabel})`,
+          tag: '<span class="badge down" style="margin-inline-end:6px;">SKIPPED</span>',
+          res: bt.fallingKnives,
+          cls: 'is-knife-row',
+        },
+        {
+          label: `Mistake #2: Selling the Red (Exit early when ${s.pairing.bxLabel} turns red mid-trade)`,
+          tag: '<span class="badge warn" style="margin-inline-end:6px;">MISTAKE 2</span>',
+          res: bt.sellOnRedBx,
+          cls: '',
+        },
+      ];
+
+      tbody.innerHTML = rows
+        .map(({ label, tag, res, cls }) => {
+          const wr = res.winRatePct !== null ? `${res.winRatePct.toFixed(1)}%` : '—';
+          const totCls = res.totalRetPct > 0 ? 'text-up' : res.totalRetPct < 0 ? 'text-down' : 'muted';
+          const avgCls = res.avgRetPct !== null ? (res.avgRetPct >= 0 ? 'text-up' : 'text-down') : 'muted';
+          return `<tr class="${cls}">
+            <td>${tag}${escapeHtml(label)}</td>
+            <td>${res.tradeCount}${res.hasOpen ? ' <span class="muted">(+1)</span>' : ''}</td>
+            <td>${wr}</td>
+            <td>${res.targetHits}</td>
+            <td>${res.bandStops}${res.earlyBxExits ? ` <span class="muted">(+${res.earlyBxExits} BX)</span>` : ''}</td>
+            <td class="${avgCls}">${fmtPct(res.avgRetPct)}</td>
+            <td class="${totCls}">${fmtPct(res.totalRetPct)}</td>
+          </tr>`;
+        })
+        .join('');
+    }
   }
 
   renderEdgeDiagnostics(latestState) {

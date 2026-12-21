@@ -42,8 +42,11 @@ import {
 import { analyzeOptionsChain } from '../src/options.js';
 import { LiveOrderBookClient } from '../src/orderbook.js';
 import { HELP_TOPICS, buildHorizonHelp } from '../src/help.js';
+import { TradingBotStackEngine, BotStackModel } from '../src/botstack.js';
+import { PullbackBXEngine } from '../src/pullback.js';
 
-const URL = process.argv[2] || 'http://localhost:8080/';
+const UNIT_ONLY = process.argv.includes('--unit-only');
+const URL = process.argv.find((a, idx) => idx >= 2 && !a.startsWith('--')) || 'http://localhost:8080/';
 let passed = 0;
 let failed = 0;
 
@@ -370,12 +373,206 @@ async function runUnitTests() {
   const missingHelp = helpKeys.filter((k) => !HELP_TOPICS[k]);
   const hHelp = buildHorizonHelp('15m', { weights: { BOCPD: 0.3, OrderFlow: 0.25 }, ens: ens['15m'] });
   assert(
-    helpKeys.length >= 18 &&
+    helpKeys.length >= 30 &&
       missingHelp.length === 0 &&
       hHelp.title.includes('+15 Minute') &&
       hHelp.how.includes('BOCPD'),
     'Every data-help topic in index.html & all 5 horizon explanations are defined',
-    `${helpKeys.length} static topics + 8 models + 5 horizons`
+    `${helpKeys.length} static topics + 9 models + 5 horizons`
+  );
+
+  // 14. 7-Indicator Trading Bot Stack: all 7 rules, causality, backtest & BotStackModel
+  // Build a synthetic sequence: 30 bars tight sideways chop -> 50 bars strong uptrend -> 25 bars breakdown
+  const botEngine = new TradingBotStackEngine();
+  const botModel = new BotStackModel();
+  const synthBars = [];
+  let pBot = 100;
+  for (let i = 0; i < 105; i++) {
+    const prevP = pBot;
+    if (i < 30) {
+      // Tight sideways chop around $100
+      pBot = 100 + Math.sin(i * 1.4) * 0.12;
+    } else if (i < 80) {
+      // Expanding strong uptrend
+      pBot = prevP * 1.0055;
+    } else {
+      // Sharp reversal below Donchian 20 low
+      pBot = prevP * 0.991;
+    }
+    const spread = i < 30 ? 0.08 : i < 80 ? pBot * 0.004 : pBot * 0.005;
+    const bar = {
+      time: t0 + i * 5 * 60_000,
+      open: prevP,
+      high: Math.max(prevP, pBot) + spread,
+      low: Math.min(prevP, pBot) - spread,
+      close: pBot,
+      volume: 100000,
+    };
+    synthBars.push(bar);
+    botEngine.update(bar, 10_000);
+    botModel.update(bar, 10_000);
+  }
+
+  const chopSnap = botEngine.history[29];
+  const trendSnap = botEngine.history[65];
+  const breakSnap = botEngine.history[96];
+
+  // Causality check: truncating future bars yields identical snapshot at index 65
+  const causalEngine = new TradingBotStackEngine();
+  for (let i = 0; i <= 65; i++) causalEngine.update(synthBars[i], 10_000);
+  const causalSnap65 = causalEngine.latest;
+  assert(
+    Math.abs(causalSnap65.md - trendSnap.md) < 1e-12 &&
+      Math.abs(causalSnap65.adx - trendSnap.adx) < 1e-12 &&
+      Math.abs(causalSnap65.rsi - trendSnap.rsi) < 1e-12 &&
+      Math.abs(causalSnap65.bbw - trendSnap.bbw) < 1e-12 &&
+      causalSnap65.donchianLow === trendSnap.donchianLow,
+    '7-Indicator Bot Stack is strictly causal (zero lookahead into future bars)'
+  );
+
+  // Verify McGinley Dynamic, ATR stop/size, ADX > 25, Supertrend, RSI > 50, BBW expanding on strong trend
+  const expectedQty = (10_000 * 0.01) / (1.5 * trendSnap.atr);
+  assert(
+    trendSnap.longOK &&
+      !trendSnap.shortOK &&
+      trendSnap.adx > 25 &&
+      trendSnap.trendOK &&
+      trendSnap.confirmLong &&
+      trendSnap.stDir < 0 &&
+      trendSnap.rsi > 70 &&
+      trendSnap.momLong &&
+      trendSnap.volOK &&
+      trendSnap.enterLong &&
+      Math.abs(trendSnap.posQty - expectedQty) < 1e-6 &&
+      Math.abs(trendSnap.stopLong - (trendSnap.close - 1.5 * trendSnap.atr)) < 1e-6,
+    'All 7 indicator rules fire cleanly on strong expanding uptrend (holding through RSI > 70)',
+    `MD=$${trendSnap.md.toFixed(2)}, ADX=${trendSnap.adx.toFixed(1)}, RSI=${trendSnap.rsi.toFixed(1)}, ATR=$${trendSnap.atr.toFixed(2)}`
+  );
+
+  // Verify chop blocks trades (ADX <= 25 or flat baseline) and breakdown triggers Donchian exitLong
+  assert(
+    !chopSnap.enterLong && !chopSnap.enterShort && breakSnap.exitLong,
+    'Chop filter blocks entries in sideways range & Donchian(20) [1] triggers exitLong on breakdown',
+    `chop ADX=${chopSnap.adx.toFixed(1)}, break close=$${breakSnap.close.toFixed(2)} < donchLow=$${breakSnap.donchianLow.toFixed(2)}`
+  );
+
+  // Verify backtest & ablation suite produce finite results and BotStackModel integrates cleanly
+  const ablation = botEngine.runAblationSuite(10_000);
+  const bsFc = enrichModelQuantiles(pBot, botModel.forecast(pBot, specs, predStd), predStd);
+  const bsFinite = specs.every((s) => Number.isFinite(bsFc[s.key]?.price) && Number.isFinite(bsFc[s.key]?.p10) && Number.isFinite(bsFc[s.key]?.p90));
+  assert(
+    ablation.full.tradeCount >= 1 &&
+      Number.isFinite(ablation.full.maxDrawdownPct) &&
+      Number.isFinite(ablation.emaBaseline.netReturnPct) &&
+      bsFinite,
+    'Causal Bot Stack backtest, 5-variant ablation suite & BotStackModel multi-horizon forecasts succeed',
+    `stack trades=${ablation.full.tradeCount}, netRet=${ablation.full.netReturnPct.toFixed(2)}%, PF=${ablation.full.profitFactor === Infinity ? '∞' : ablation.full.profitFactor?.toFixed(2) ?? '—'}`
+  );
+
+  // Verify LLM prompt includes 7-Indicator Bot Stack telemetry when passed
+  const { userPrompt: botPrompt } = buildForecastPrompt({
+    symbol: 'TSLA',
+    companyName: 'Tesla, Inc.',
+    currentPrice: trendSnap.close,
+    timestampIso: new Date().toISOString(),
+    recentBars: synthBars.slice(60, 66),
+    botStack: trendSnap,
+  });
+  assert(
+    botPrompt.includes('7-Indicator Bot Stack') &&
+      botPrompt.includes('McGinley(14)') &&
+      botPrompt.includes('Supertrend(10,3)') &&
+      botPrompt.includes('Donchian(20)'),
+    'LLM prompt embeds 7-Indicator Bot Stack telemetry'
+  );
+
+  // 15. Pullback vs. Falling Knife (BX + Market Structure): causality, HTF BX, all 5 Decision Matrix states & backtest
+  const pbEngine = new PullbackBXEngine('5m_15m');
+  const pbBars = [];
+  const pbStart = Math.floor(t0 / (15 * 60_000)) * (15 * 60_000);
+  let pPb = 100;
+  for (let i = 0; i < 210; i++) {
+    const prevP = pPb;
+    if (i < 54) {
+      // Base / soft downtrend so 15m RSI & its 14-SMA anchor low (~30-40)
+      pPb = prevP * (i % 3 === 0 ? 1.001 : 0.9985);
+    } else if (i < 76) {
+      // Fresh bull breakout into green band -> 15m RSI rises to ~75 while 14-SMA lags at ~48 -> DON'T CHASE
+      pPb = prevP * (i % 5 === 0 ? 0.9992 : 1.0028);
+    } else if (i < 81) {
+      // Clean pullback to the green middle line while 15m BX stays strongly GREEN -> CONDITIONS_MET!
+      pPb = prevP * 0.9972;
+    } else if (i < 105) {
+      // Digestion inside green band -> HOLD_PLAN (even if BX softens)
+      pPb = prevP * (i % 2 === 0 ? 1.0004 : 0.9997);
+    } else if (i < 122) {
+      // Rally up to touch prior Equal High target
+      pPb = prevP * 1.0032;
+    } else if (i < 166) {
+      // Exhaustion stall -> 15m RSI drops below 14-SMA (BX turns RED) while band stays green,
+      // then price drops to test the green middle line -> SKIP_KNIFE!
+      if (i < 156) pPb = prevP * (i % 2 === 0 ? 1.0005 : 0.9999);
+      else pPb = prevP * 0.9968;
+    } else {
+      // Full structure breakdown -> red band (NO_SETUP)
+      pPb = prevP * 0.991;
+    }
+    const bar = {
+      time: pbStart + i * 5 * 60_000,
+      open: prevP,
+      high: Math.max(prevP, pPb) * 1.0018,
+      low: Math.min(prevP, pPb) * 0.9982,
+      close: pPb,
+      volume: 80000,
+    };
+    pbBars.push(bar);
+    pbEngine.update(bar);
+  }
+
+  // Causality check: truncating future bars yields identical snapshot at index 100
+  const pbCausal = new PullbackBXEngine('5m_15m');
+  for (let i = 0; i <= 100; i++) pbCausal.update(pbBars[i]);
+  const pbSnap100 = pbEngine.history[100];
+  assert(
+    Math.abs(pbCausal.latest.mid - pbSnap100.mid) < 1e-12 &&
+      Math.abs(pbCausal.latest.htfRsi - pbSnap100.htfRsi) < 1e-12 &&
+      Math.abs(pbCausal.latest.bxSpread - pbSnap100.bxSpread) < 1e-12 &&
+      pbCausal.latest.decision === pbSnap100.decision,
+    'Pullback vs. Falling Knife (HTF BX + Band) is strictly causal (zero lookahead)'
+  );
+
+  // Check all 5 Decision Matrix states across the lifecycle
+  const sawDontChase = pbEngine.history.slice(60, 76).some((s) => s.decision === 'DONT_CHASE');
+  const sawCondMet = pbEngine.history.slice(75, 86).some((s) => s.decision === 'CONDITIONS_MET');
+  const sawHoldPlan = pbEngine.history.slice(78, 122).some((s) => s.decision === 'HOLD_PLAN');
+  const sawSkipKnife = pbEngine.history.slice(125, 175).some((s) => s.decision === 'SKIP_KNIFE');
+  const sawNoSetup = pbEngine.history.slice(175, 210).some((s) => s.decision === 'NO_SETUP' && !s.bandGreen);
+  assert(
+    sawDontChase && sawCondMet && sawHoldPlan && sawSkipKnife && sawNoSetup,
+    'Pullback BX Decision Matrix fires all 5 states (DONT_CHASE, CONDITIONS_MET, HOLD_PLAN, SKIP_KNIFE, NO_SETUP)',
+    `dontChase=${sawDontChase}, condMet=${sawCondMet}, holdPlan=${sawHoldPlan}, skipKnife=${sawSkipKnife}, noSetup=${sawNoSetup}`
+  );
+
+  // Verify Playbook Backtest + Histogram + LLM prompt embedding
+  const pbBt = pbEngine.runPlaybookBacktest();
+  const pbHist = pbEngine.getBxHistogram(20);
+  const { userPrompt: pbPrompt } = buildForecastPrompt({
+    symbol: 'TSLA',
+    companyName: 'Tesla, Inc.',
+    currentPrice: pbSnap100.close,
+    timestampIso: new Date().toISOString(),
+    recentBars: pbBars.slice(95, 101),
+    pullbackBx: pbSnap100,
+  });
+  assert(
+    pbBt.qualified.tradeCount >= 1 &&
+      pbBt.qualified.targetHits >= 1 &&
+      pbBt.fallingKnives.tradeCount >= 1 &&
+      pbHist.length > 0 &&
+      pbPrompt.includes('Pullback vs. Falling Knife') &&
+      pbPrompt.includes('EqualHighTarget'),
+    'Playbook Backtest tracks Qualified Pullbacks / Equal-High hits / Skipped Knives, HTF BX histogram & LLM prompt',
+    `qualified=${pbBt.qualified.tradeCount}, eqHighHits=${pbBt.qualified.targetHits}, knivesSkipped=${pbBt.fallingKnives.tradeCount}`
   );
 }
 
@@ -801,6 +998,71 @@ async function runBrowserTests() {
       `${edgeSnap.optIv} | ${edgeSnap.todPhase} | ${edgeSnap.vix} | ${edgeSnap.confCov} | ${edgeSnap.dbMem}`
     );
 
+    // 10b. 7-Indicator Trading Bot Stack panel, Chart Overlay toggle & Ablation table
+    const botStackRes = await ev(`(() => {
+      const verdict = document.getElementById('botStackVerdictBadge')?.textContent;
+      const md = document.getElementById('botMcGinleyVal')?.textContent;
+      const atr = document.getElementById('botAtrVal')?.textContent;
+      const adx = document.getElementById('botAdxVal')?.textContent;
+      const st = document.getElementById('botStVal')?.textContent;
+      const rsi = document.getElementById('botRsiVal')?.textContent;
+      const bbw = document.getElementById('botBbwVal')?.textContent;
+      const donch = document.getElementById('botDonchianVal')?.textContent;
+      const abRows = document.querySelectorAll('#botAblationBody tr').length;
+      const btn = document.getElementById('toggleBotOverlayBtn');
+      const beforePressed = btn?.getAttribute('aria-pressed');
+      btn?.click();
+      const afterPressed = btn?.getAttribute('aria-pressed');
+      const legendActive = document.querySelector('#chartLegend [data-series="botOverlay"]')?.classList.contains('active');
+      btn?.click();
+      return { verdict, md, atr, adx, st, rsi, bbw, donch, abRows, beforePressed, afterPressed, legendActive };
+    })()`);
+    assert(
+      botStackRes.md?.includes('$') &&
+        botStackRes.atr?.includes('$') &&
+        botStackRes.st?.includes('$') &&
+        botStackRes.donch?.includes('$') &&
+        botStackRes.abRows === 5 &&
+        botStackRes.beforePressed === 'false' &&
+        botStackRes.afterPressed === 'true' &&
+        botStackRes.legendActive === true,
+      '7-Indicator Bot Stack renders all 7 cards, 5-row ablation table & syncs Chart Overlay toggle',
+      `${botStackRes.verdict} | MD ${botStackRes.md} | ADX ${botStackRes.adx} | RSI ${botStackRes.rsi}`
+    );
+
+    // 10c. Pullback vs. Falling Knife (BX + Market Structure) panel, Pairing switch & Band Overlay toggle
+    const pbRes = await ev(`(() => {
+      const dec = document.getElementById('pbDecisionBadge')?.textContent;
+      const mid = document.getElementById('pbBandMidVal')?.textContent;
+      const bx = document.getElementById('pbBxVal')?.textContent;
+      const btRows = document.querySelectorAll('#pbBacktestBody tr').length;
+      const histBars = document.querySelectorAll('#pbBxHistogram .pb-bx-bar').length;
+      const btn = document.getElementById('togglePbBandBtn');
+      const beforeP = btn?.getAttribute('aria-pressed');
+      btn?.click();
+      const afterP = btn?.getAttribute('aria-pressed');
+      const legendOn = document.querySelector('#chartLegend [data-series="pullbackBand"]')?.classList.contains('active');
+      btn?.click();
+      const sel = document.getElementById('pbPairingSelect');
+      sel.value = '15m_60m';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      const bxTitle60 = document.getElementById('pbBxTitle')?.textContent;
+      sel.value = '5m_15m';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      return { dec, mid, bx, btRows, histBars, beforeP, afterP, legendOn, bxTitle60 };
+    })()`);
+    assert(
+      pbRes.mid?.includes('$') &&
+        pbRes.btRows === 3 &&
+        pbRes.histBars > 0 &&
+        pbRes.beforeP === 'false' &&
+        pbRes.afterP === 'true' &&
+        pbRes.legendOn === true &&
+        pbRes.bxTitle60?.includes('60m BX'),
+      'Pullback vs. Falling Knife panel renders Band/HTF BX, 3-row check table, switches pairing & syncs Band overlay',
+      `${pbRes.dec} | Mid ${pbRes.mid} | BX ${pbRes.bx}`
+    );
+
     // Prompt Viewer modal previews exact live System + User prompt
     const promptModalRes = await ev(`(() => {
       document.getElementById('llmViewPromptBtn').click();
@@ -895,7 +1157,9 @@ async function runBrowserTests() {
 }
 
 await runUnitTests();
-await runBrowserTests();
+if (!UNIT_ONLY) {
+  await runBrowserTests();
+}
 
 console.log(`\n=== SUITE SUMMARY: ${passed} passed, ${failed} failed ===`);
 if (failed > 0) process.exit(1);

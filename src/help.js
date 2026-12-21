@@ -107,6 +107,101 @@ export const HELP_TOPICS = {
     how: 'Fits a rolling 60-bar AR(1) regression r_t = μ + φ·r_{t-1} + ε_t and iterates the analytical multi-step expectation across horizons.',
     read: 'Negative φ captures 5-minute snapback after sharp single-bar moves; positive φ captures brief continuation.',
   },
+  model_botstack: {
+    title: 'BotStack (7-Indicator Trend Bot)',
+    tag: 'Rule-Based Trend Stack',
+    what: 'Projects ATR-scaled trend continuation only when all 5 entry gates align (McGinley Dynamic baseline, ADX > 25, Supertrend, RSI 50, and expanding Bollinger Band Width) and sits flat in chop.',
+    how: 'Evaluates McGinley(14) + ADX(14)>25 + Supertrend(10,3) + RSI(14) midline 50 + BBW(20,2) > SMA(20) strictly causally on every bar, scaling drift by ATR(14) and dampening immediately on Donchian(20) exit breaks.',
+    read: 'Excels in expanding, persistent intraday trends and intentionally emits HOLD/flat signals during sideways chop or squeezes.',
+  },
+
+  // === 7-INDICATOR TRADING BOT STACK ===
+  bot_stack: {
+    title: '7-Indicator Trading Bot Stack',
+    tag: 'Rule-Based System & Backtest',
+    what: 'Combines 7 non-overlapping indicator roles into one strictly causal entry/exit/sizing bot: 1 baseline, 1 stop & size, 1 trend strength filter, 2 independent confirmations, 1 volatility filter, and 1 mechanical exit.',
+    how: 'Entry requires McGinley Dynamic(14) direction + ADX(14) > 25 + Supertrend(10,3) agreement + RSI(14) on the matching side of 50 + BBW(20,2) above its 20-bar average. Positions risk 1% equity at a fixed 1.5× ATR(14) stop (no trailing stop) and exit on a 20-bar Donchian Channel break.',
+    read: 'Every indicator has a distinct job. Check the Causal Backtest & Filter Ablation table underneath to compare trade count, profit factor, max drawdown, and 0.1%/side fees with and without each filter.',
+  },
+  ind_mcginley: {
+    title: '01 · McGinley Dynamic (14)',
+    tag: 'Baseline · Trend',
+    what: 'Adaptive trend baseline that speeds up during fast moves and slows down in sideways noise to forbid trading against the trend.',
+    how: 'md = md[1] + (close − md[1]) / (0.6 × 14 × (close / md[1])⁴). Longs require close > md and rising md; shorts require close < md and falling md; mixed = flat.',
+    read: 'The baseline does not pick entries — it forbids the wrong half of trades before any confirmation runs, with fewer whipsaws than an EMA(14).',
+  },
+  ind_atr: {
+    title: '02 · Average True Range — ATR(14)',
+    tag: 'Stop & Position Sizing',
+    what: 'Sets an objective volatility-scaled stop distance and sizes every trade to risk exactly 1% of account equity.',
+    how: 'Wilder’s ATR(14) sets a fixed stop at entry ∓ 1.5 × ATR (no trailing stops) and computes shares via qty = (equity × 0.01) / (1.5 × ATR).',
+    read: 'Quiet markets yield tighter stops and larger share size; volatile markets widen the stop and cut share size automatically so risk stays fixed at 1%.',
+  },
+  ind_adx: {
+    title: '03 · ADX (14) · Threshold 25',
+    tag: 'Trend Strength Filter',
+    what: 'Measures trend strength regardless of direction and blocks all entries during choppy sideways ranges.',
+    how: 'Wilder’s DMI(14, 14) computes +DI, −DI, and ADX. Rule: trendOK = ADX > 25. Below 25, the bot sits out no matter how strongly other indicators fire.',
+    read: 'A filter never adds trades — it removes losing range trades. Compare the "Without ADX > 25" ablation row to verify it cuts chop and raises profit factor.',
+  },
+  ind_supertrend: {
+    title: '04 · Supertrend (ATR 10, Mult 3)',
+    tag: 'Confirmation · Direction',
+    what: 'ATR-based directional band that flips above or below price on trend shifts to independently confirm the McGinley baseline.',
+    how: 'Sticky ATR(10) × 3 bands around (H+L)/2: bullish (stDir < 0) when price stays above the lower band, bearish (stDir > 0) when below the upper band.',
+    read: 'Because Supertrend is built from ATR while McGinley is built from price speed, agreement between the two is genuine independent confirmation.',
+  },
+  ind_rsi50: {
+    title: '05 · RSI (14) · Midline 50',
+    tag: 'Confirmation · Momentum',
+    what: 'Confirms trend momentum using the 50 midline only — never using 70/30 overbought or oversold levels to exit winners early.',
+    how: 'Wilder’s RSI(14): momLong = RSI > 50, momShort = RSI < 50. Overbought/oversold thresholds are intentionally absent.',
+    read: 'RSI above 70 in an uptrend is not a sell signal — it shows a strong trend working. Letting winners hold through RSI > 70 drives larger average winners.',
+  },
+  ind_bbw: {
+    title: '06 · Bollinger Band Width (20, 2)',
+    tag: 'Volatility Filter',
+    what: 'Measures whether market volatility is expanding or squeezed so the bot avoids paying fees in dead markets.',
+    how: 'Computes 20-bar Bollinger Bands (2σ), width bbw = (upper − lower) / mid, and checks volOK = bbw > SMA(bbw, 20).',
+    read: 'Does not guess breakout direction during a squeeze — waits for width to expand above its 20-bar average, then lets baseline and confirmations choose direction.',
+  },
+  ind_donchian: {
+    title: '07 · Donchian Channel (20 bars)',
+    tag: 'Mechanical Exit',
+    what: 'Clean mechanical trend exit: stay long until price closes below the prior 20-bar low (or above the prior 20-bar high for shorts), with no fixed take-profit.',
+    how: 'Strictly causal shifted [1] extremes: exitLong = close < lowest(low, 20)[1]; exitShort = close > highest(high, 20)[1], paired with the fixed 1.5× ATR stop.',
+    read: 'No fixed profit targets or gut-feeling exits — lets big trend runners pay for smaller stopped-out trades.',
+  },
+
+  // === PULLBACK VS. FALLING KNIFE (BX + MARKET STRUCTURE) ===
+  pullback_bx: {
+    title: 'Pullback vs. Falling Knife (BX + Structure)',
+    tag: 'Multi-Timeframe Entry Filter',
+    what: 'Separates real buyable pullbacks from falling knives by pairing Market Structure (Trading Band) with Higher-Timeframe BX buying pressure — strictly as an entry filter, never an exit.',
+    how: 'Requires all 3 conditions at entry: (1) Green trading band (bullish structure), (2) Price testing the band’s middle line (limit order, don’t chase), and (3) BX one timeframe up is green (HTF RSI > 14-SMA of RSI). Target = touch of prior Equal High; Stop = trading bar closes with band red.',
+    read: 'A discount alone is not a setup. If HTF BX is red at the middle line, skip the falling knife. If HTF BX turns red AFTER you are already in a qualified trade, ignore it and hold the plan to target or red-band close.',
+  },
+  pb_structure_band: {
+    title: 'Market Structure & Trading Band',
+    tag: 'Context & Entry Location',
+    what: 'Defines whether the trend environment is bullish (green band) or bearish/redistribution (red band) and marks the middle-line discount entry location.',
+    how: 'Computes the EMA(21) middle line ± 1.0× ATR(14) cycle envelope and tracks prior swing highs/lows on the trading timeframe. Closing below the prior swing low with a rolling band triggers a red-band structure break.',
+    read: 'The band gives context and entry location — never override a red band even if higher-timeframe BX is green.',
+  },
+  pb_htf_bx: {
+    title: 'Multi-Timeframe BX (One Level Up)',
+    tag: 'Buying Pressure Proxy',
+    what: 'BXTrender buying-pressure filter checked strictly ONE timeframe above your trading band (e.g., 5m Band → 15m BX, 15m Band → 60m BX; or Daily → Weekly, Weekly → Monthly on swing charts).',
+    how: 'Aggregates higher-timeframe closes causally (zero lookahead), computes Wilder’s RSI(14) and compares it to its own 14-period SMA: Green = RSI > 14-SMA (buyers in control), Red = RSI ≤ 14-SMA (sellers in control).',
+    read: 'Applies at ONE moment only: entry. Not green at entry = skip. Turns red after entry = do NOT sell.',
+  },
+  pb_decision_matrix: {
+    title: '5-State Entry Decision & Trade Plan',
+    tag: 'Mechanical Playbook Rules',
+    what: 'Maps the live band color, middle-line distance, HTF BX state, and open-trade status into one unambiguous action: Conditions Met, Don’t Chase, Skip Falling Knife, No Setup, or Hold the Plan.',
+    how: 'Avoids three classic mistakes: (1) Buying the green away from the middle line, (2) Selling when BX turns red mid-trade, and (3) Checking BX on the wrong timeframe instead of one level up.',
+    read: 'Target is always a touch of the prior Equal High; invalidation stop is a trading-timeframe bar closing with the band red.',
+  },
 
   // === LLM PANEL ===
   llm_forecast: {
@@ -246,7 +341,7 @@ export function buildHorizonHelp(hKey, ctx = {}) {
     title: `${label} Ensemble Forecast`,
     tag: isShort ? 'Ultra-Short Horizon' : 'Intraday Horizon',
     what: `Predicts the ${hKey === '1m' ? '1-minute' : '5-minute'} closing price ${label} ahead, along with its calibrated 80% range (P10–P90), P(UP), BOCPD ±1σ band, and GARCH 95% VaR/ES.${liveLine}`,
-    how: `Combines all 7 base models using dedicated ${label} online Hedge weights${topModels ? ` (top active weights: ${topModels})` : ''}, tilted by ET session phase & Options Dealer GEX, scaled by Options IV & Adaptive Conformal Calibration.${extraShort}`,
+    how: `Combines all 8 base models using dedicated ${label} online Hedge weights${topModels ? ` (top active weights: ${topModels})` : ''}, tilted by ET session phase & Options Dealer GEX, scaled by Options IV & Adaptive Conformal Calibration.${extraShort}`,
     read: 'Click anywhere on the card body to lock the main chart’s historical error overlay and diagnostics onto this horizon.',
   };
 }

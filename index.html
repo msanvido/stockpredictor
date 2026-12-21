@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=20261216b" />
+  <link rel="stylesheet" href="styles.css?v=20261220b" />
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
@@ -270,6 +270,9 @@
             <button type="button" class="legend-item active" data-series="ouGarch" aria-pressed="true"><i class="dot ougarch"></i>OU-GARCH</button>
             <button type="button" class="legend-item active" data-series="hmm" aria-pressed="true"><i class="dot hmm"></i>RegimeHMM</button>
             <button type="button" class="legend-item active" data-series="marketBeta" aria-pressed="true"><i class="dot mbeta"></i>MarketBeta</button>
+            <button type="button" class="legend-item active" data-series="botStack" aria-pressed="true"><i class="dot botstack"></i>BotStack</button>
+            <button type="button" class="legend-item" data-series="botOverlay" aria-pressed="false" title="Overlay McGinley Dynamic(14), Supertrend(10,3), and Donchian(20) exit channel on price chart"><i class="dot botoverlay"></i>Bot Overlays</button>
+            <button type="button" class="legend-item" data-series="pullbackBand" aria-pressed="false" title="Overlay Green/Red Smart Money Trading Band, Middle Line, and Equal High target on price chart"><i class="dot pbband"></i>Pullback Band</button>
             <button type="button" class="legend-item active" data-series="ema" aria-pressed="true"><i class="dot ema"></i>EMA+Vol</button>
             <button type="button" class="legend-item active" data-series="ar1" aria-pressed="true"><i class="dot ar1"></i>AR(1)</button>
             <button type="button" class="legend-item active" data-series="llm" aria-pressed="true"><i class="dot llm"></i>LLM</button>
@@ -499,6 +502,266 @@
       </div>
     </section>
 
+    <section class="panel botstack-panel" id="botStackPanel" aria-label="7-Indicator Trading Bot Stack and Causal Backtest">
+      <div class="panel-head">
+        <div>
+          <h3>7-Indicator Trading Bot Stack <button type="button" class="info-btn" data-help="bot_stack" aria-label="Explain 7-Indicator Trading Bot Stack">i</button></h3>
+          <p class="panel-sub">Baseline (McGinley 14) · Stop/Size (1.5× ATR 14) · Trend (ADX 14 &gt; 25) · Confirm (Supertrend 10,3 + RSI 50) · Vol (BBW 20,2) · Exit (Donchian 20)</p>
+        </div>
+        <div class="botstack-actions">
+          <span id="botStackVerdictBadge" class="badge neutral">Warming Up</span>
+          <span id="botStackGatesBadge" class="badge neutral">0/5 Gates</span>
+          <label class="bot-equity-field" title="Account equity used for 1% risk ATR position sizing & backtest">
+            <span class="muted">1% Risk on</span>
+            <select id="botEquitySelect" aria-label="Backtest equity for 1% risk ATR sizing">
+              <option value="10000" selected>$10k</option>
+              <option value="25000">$25k</option>
+              <option value="50000">$50k</option>
+              <option value="100000">$100k</option>
+            </select>
+          </label>
+          <button type="button" id="toggleBotOverlayBtn" class="btn ghost" aria-pressed="false" title="Toggle McGinley Dynamic, Supertrend, and Donchian Channel lines on the price chart">Show on Chart</button>
+        </div>
+      </div>
+
+      <div class="bot-indicators-grid">
+        <article class="bot-ind-card" id="botCardMcGinley">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">01</span>
+            <span class="bot-ind-role">BASELINE · TREND</span>
+            <button type="button" class="info-btn" data-help="ind_mcginley" aria-label="Explain McGinley Dynamic">i</button>
+            <span id="botMcGinleyBadge" class="badge neutral">—</span>
+          </div>
+          <div class="bot-ind-title">McGinley Dynamic (14)</div>
+          <div class="bot-ind-val" id="botMcGinleyVal">—</div>
+          <div class="bot-ind-foot" id="botMcGinleyFoot">Above &amp; rising = long only · Mixed = flat</div>
+        </article>
+
+        <article class="bot-ind-card" id="botCardAtr">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">02</span>
+            <span class="bot-ind-role">STOP &amp; SIZE</span>
+            <button type="button" class="info-btn" data-help="ind_atr" aria-label="Explain ATR Stop and Sizing">i</button>
+            <span id="botAtrBadge" class="badge neutral">1.5× ATR</span>
+          </div>
+          <div class="bot-ind-title">ATR (14) · 1% Risk</div>
+          <div class="bot-ind-val" id="botAtrVal">—</div>
+          <div class="bot-ind-foot" id="botAtrFoot">Stop: — · Size: — shs (no trailing stop)</div>
+        </article>
+
+        <article class="bot-ind-card" id="botCardAdx">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">03</span>
+            <span class="bot-ind-role">TREND STRENGTH</span>
+            <button type="button" class="info-btn" data-help="ind_adx" aria-label="Explain ADX Trend Strength Filter">i</button>
+            <span id="botAdxBadge" class="badge neutral">—</span>
+          </div>
+          <div class="bot-ind-title">ADX (14) · &gt; 25</div>
+          <div class="bot-ind-val" id="botAdxVal">—</div>
+          <div class="bot-ind-meter" aria-hidden="true">
+            <div id="botAdxBar" class="bot-ind-meter-fill" style="width: 0%"></div>
+            <div class="bot-ind-threshold" style="inset-inline-start: 41.7%" title="ADX 25 threshold"></div>
+          </div>
+          <div class="bot-ind-foot" id="botAdxFoot">+DI — · −DI — · Under 25 = no trade</div>
+        </article>
+
+        <article class="bot-ind-card" id="botCardSupertrend">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">04</span>
+            <span class="bot-ind-role">CONFIRM · DIR</span>
+            <button type="button" class="info-btn" data-help="ind_supertrend" aria-label="Explain Supertrend Confirmation">i</button>
+            <span id="botStBadge" class="badge neutral">—</span>
+          </div>
+          <div class="bot-ind-title">Supertrend (10, 3)</div>
+          <div class="bot-ind-val" id="botStVal">—</div>
+          <div class="bot-ind-foot" id="botStFoot">Must agree with McGinley baseline</div>
+        </article>
+
+        <article class="bot-ind-card" id="botCardRsi">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">05</span>
+            <span class="bot-ind-role">CONFIRM · MOM</span>
+            <button type="button" class="info-btn" data-help="ind_rsi50" aria-label="Explain RSI Midline 50">i</button>
+            <span id="botRsiBadge" class="badge neutral">—</span>
+          </div>
+          <div class="bot-ind-title">RSI (14) · Midline 50</div>
+          <div class="bot-ind-val" id="botRsiVal">—</div>
+          <div class="bot-ind-meter" aria-hidden="true">
+            <div id="botRsiBar" class="bot-ind-meter-fill" style="width: 50%"></div>
+            <div class="bot-ind-threshold" style="inset-inline-start: 50%" title="RSI 50 midline"></div>
+          </div>
+          <div class="bot-ind-foot" id="botRsiFoot">&gt;50 long · &lt;50 short · No 70/30 exit</div>
+        </article>
+
+        <article class="bot-ind-card" id="botCardBbw">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">06</span>
+            <span class="bot-ind-role">VOLATILITY FILTER</span>
+            <button type="button" class="info-btn" data-help="ind_bbw" aria-label="Explain Bollinger Band Width Filter">i</button>
+            <span id="botBbwBadge" class="badge neutral">—</span>
+          </div>
+          <div class="bot-ind-title">Bollinger Width (20, 2)</div>
+          <div class="bot-ind-val" id="botBbwVal">—</div>
+          <div class="bot-ind-foot" id="botBbwFoot">20-bar SMA: — · Expanding = entries OK</div>
+        </article>
+
+        <article class="bot-ind-card" id="botCardDonchian">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">07</span>
+            <span class="bot-ind-role">EXIT RULE</span>
+            <button type="button" class="info-btn" data-help="ind_donchian" aria-label="Explain Donchian Channel Exit">i</button>
+            <span id="botDonchianBadge" class="badge neutral">—</span>
+          </div>
+          <div class="bot-ind-title">Donchian Channel (20)</div>
+          <div class="bot-ind-val" id="botDonchianVal">—</div>
+          <div class="bot-ind-foot" id="botDonchianFoot">Prior 20-bar High/Low · No fixed TP</div>
+        </article>
+      </div>
+
+      <div class="bot-backtest-bar" id="botBacktestSummary" aria-label="Causal intraday backtest summary">
+        <div class="bot-bt-stat">
+          <span class="bot-bt-label">Stack Trades</span>
+          <span class="bot-bt-val" id="botBtTrades">—</span>
+        </div>
+        <div class="bot-bt-stat">
+          <span class="bot-bt-label">Win Rate</span>
+          <span class="bot-bt-val" id="botBtWinRate">—</span>
+        </div>
+        <div class="bot-bt-stat">
+          <span class="bot-bt-label">Profit Factor</span>
+          <span class="bot-bt-val" id="botBtPf">—</span>
+        </div>
+        <div class="bot-bt-stat">
+          <span class="bot-bt-label">Max Drawdown</span>
+          <span class="bot-bt-val" id="botBtMaxDd">—</span>
+        </div>
+        <div class="bot-bt-stat">
+          <span class="bot-bt-label">Avg Win / Loss</span>
+          <span class="bot-bt-val" id="botBtAvgWl">—</span>
+        </div>
+        <div class="bot-bt-stat">
+          <span class="bot-bt-label">Net Return (0.1%/side)</span>
+          <span class="bot-bt-val" id="botBtNetRet">—</span>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="bot-ablation-table">
+          <thead>
+            <tr>
+              <th>Causal Backtest Variant (Loaded 5m Bars)</th>
+              <th>Trades</th>
+              <th>Win Rate</th>
+              <th>Profit Factor</th>
+              <th>Max DD</th>
+              <th>Est. Fees (0.1%)</th>
+              <th>Net Return</th>
+            </tr>
+          </thead>
+          <tbody id="botAblationBody">
+            <tr><td colspan="7" class="empty-row">Running causal 7-indicator stack backtest…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel pullback-panel" id="pullbackPanel" aria-label="Pullback vs Falling Knife BX and Market Structure">
+      <div class="panel-head">
+        <div>
+          <h3>Pullback vs. Falling Knife · BX + Market Structure <button type="button" class="info-btn" data-help="pullback_bx" aria-label="Explain Pullback vs Falling Knife BX Framework">i</button></h3>
+          <p class="panel-sub">A discount is not a setup · Green trading band + Middle-line limit test + BX (RSI &gt; 14-SMA) one timeframe up · Entry filter only, never an exit</p>
+        </div>
+        <div class="pullback-actions">
+          <span id="pbDecisionBadge" class="badge neutral">Warming Up</span>
+          <label class="bot-equity-field" title="Pairing rule: always check BX one timeframe above the trading band (Daily→Weekly, Weekly→Monthly; Intraday 5m→15m or 15m→60m)">
+            <span class="muted">Pairing</span>
+            <select id="pbPairingSelect" aria-label="Trading Band to Higher-Timeframe BX pairing">
+              <option value="5m_15m" selected>5m Band → 15m BX</option>
+              <option value="15m_60m">15m Band → 60m BX</option>
+            </select>
+          </label>
+          <button type="button" id="togglePbBandBtn" class="btn ghost" aria-pressed="false" title="Toggle Green/Red Trading Band, dashed Middle Line, and Equal High target on the price chart">Show Band on Chart</button>
+        </div>
+      </div>
+
+      <div class="pb-grid">
+        <article class="bot-ind-card" id="pbBandCard">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">01</span>
+            <span class="bot-ind-role">STRUCTURE &amp; BAND</span>
+            <button type="button" class="info-btn" data-help="pb_structure_band" aria-label="Explain Market Structure Trading Band">i</button>
+            <span id="pbBandBadge" class="badge neutral">—</span>
+          </div>
+          <div class="bot-ind-title" id="pbBandTitle">5m Trading Band · Middle Line</div>
+          <div class="bot-ind-val" id="pbBandMidVal">—</div>
+          <div class="bot-ind-foot" id="pbBandFoot">Range: — · Location: —</div>
+        </article>
+
+        <article class="bot-ind-card" id="pbBxCard">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">02</span>
+            <span class="bot-ind-role">BX · ONE LEVEL UP</span>
+            <button type="button" class="info-btn" data-help="pb_htf_bx" aria-label="Explain Multi-Timeframe BX">i</button>
+            <span id="pbBxBadge" class="badge neutral">—</span>
+          </div>
+          <div class="bot-ind-title" id="pbBxTitle">15m BX (RSI vs 14-SMA)</div>
+          <div class="bot-ind-val" id="pbBxVal">—</div>
+          <div id="pbBxHistogram" class="pb-bx-hist" aria-label="Higher-timeframe BX pressure histogram"></div>
+          <div class="bot-ind-foot" id="pbBxFoot">RSI — vs 14-SMA — · Entry filter only</div>
+        </article>
+
+        <article class="bot-ind-card" id="pbPlanCard">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">03</span>
+            <span class="bot-ind-role">ACTION · TARGET &amp; STOP</span>
+            <button type="button" class="info-btn" data-help="pb_decision_matrix" aria-label="Explain Entry Decision Matrix and Trade Plan">i</button>
+            <span id="pbChecklistBadge" class="badge neutral">0/4 Ready</span>
+          </div>
+          <div class="bot-ind-title" id="pbActionHeadline">Evaluating pullback setup…</div>
+          <p class="pb-action-copy" id="pbActionExplain">Waiting for trading band and higher-timeframe BX bars…</p>
+          <div class="pb-plan-levels">
+            <span>Limit Mid: <strong id="pbLimitLevel">—</strong></span>
+            <span>Equal High Target: <strong id="pbTargetLevel">—</strong></span>
+            <span>Stop: <strong id="pbStopRule">Band closes red</strong></span>
+          </div>
+        </article>
+
+        <article class="bot-ind-card pb-checklist-card">
+          <div class="bot-ind-head">
+            <span class="bot-ind-num">04</span>
+            <span class="bot-ind-role">PRE-ENTRY CHECKLIST</span>
+            <span class="badge neutral">Tick All 4</span>
+          </div>
+          <ul class="pb-checklist" id="pbChecklist">
+            <li id="pbChkBand"><span class="pb-chk-box">☐</span> Trading band is green</li>
+            <li id="pbChkBx"><span class="pb-chk-box">☐</span> BX one timeframe up is green</li>
+            <li id="pbChkMid"><span class="pb-chk-box">☐</span> Limit order at the middle line</li>
+            <li id="pbChkPlan"><span class="pb-chk-box">☐</span> Equal-high target &amp; red-band stop set</li>
+          </ul>
+          <div class="bot-ind-foot" id="pbMistakeGuard">Rule: Not green at entry = skip · Red after entry = hold</div>
+        </article>
+      </div>
+
+      <div class="table-wrap">
+        <table class="bot-ablation-table">
+          <thead>
+            <tr>
+              <th>Pullback vs. Falling Knife Causal Check (Loaded Bars)</th>
+              <th>Setups</th>
+              <th>Win Rate</th>
+              <th>Equal-High Hits</th>
+              <th>Band-Red Stops</th>
+              <th>Avg Ret</th>
+              <th>Total Ret</th>
+            </tr>
+          </thead>
+          <tbody id="pbBacktestBody">
+            <tr><td colspan="7" class="empty-row">Evaluating qualified pullbacks vs. falling knives…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="tables-grid">
       <div class="panel">
         <div class="panel-head">
@@ -544,6 +807,7 @@
               <option value="OU-GARCH">OU-GARCH</option>
               <option value="RegimeHMM">RegimeHMM</option>
               <option value="MarketBeta">MarketBeta</option>
+              <option value="BotStack">BotStack (7-Ind)</option>
               <option value="EMA+Vol">EMA+Vol</option>
               <option value="AR(1)">AR(1)</option>
               <option value="LLM">LLM (On-Demand)</option>
@@ -843,6 +1107,6 @@
     </div>
   </div>
 
-  <script type="module" src="src/app.js?v=20261216a"></script>
+  <script type="module" src="src/app.js?v=20261220b"></script>
 </body>
 </html>

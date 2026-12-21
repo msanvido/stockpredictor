@@ -928,24 +928,26 @@ export class AdaptiveEnsembleWeighter {
     }
   }
 
-  getWeights(useOrderFlow = true, useMarketBeta = false) {
+  getWeights(useOrderFlow = true, useMarketBeta = false, useBotStack = true) {
     const priors = useOrderFlow
       ? {
-          BOCPD: 0.20,
-          OrderFlow: 0.20,
-          'OU-GARCH': 0.16,
-          RegimeHMM: 0.13,
-          'EMA+Vol': 0.13,
-          'AR(1)': 0.08,
-          ...(useMarketBeta ? { MarketBeta: 0.10 } : {}),
+          BOCPD: 0.18,
+          OrderFlow: 0.18,
+          'OU-GARCH': 0.15,
+          RegimeHMM: 0.12,
+          'EMA+Vol': 0.11,
+          'AR(1)': 0.07,
+          ...(useBotStack ? { BotStack: 0.10 } : {}),
+          ...(useMarketBeta ? { MarketBeta: 0.09 } : {}),
         }
       : {
-          BOCPD: 0.25,
-          'OU-GARCH': 0.20,
-          RegimeHMM: 0.15,
-          'EMA+Vol': 0.18,
-          'AR(1)': 0.12,
-          ...(useMarketBeta ? { MarketBeta: 0.10 } : {}),
+          BOCPD: 0.23,
+          'OU-GARCH': 0.18,
+          RegimeHMM: 0.14,
+          'EMA+Vol': 0.16,
+          'AR(1)': 0.10,
+          ...(useBotStack ? { BotStack: 0.10 } : {}),
+          ...(useMarketBeta ? { MarketBeta: 0.09 } : {}),
         };
 
     // Normalize base priors
@@ -1008,15 +1010,15 @@ export class HorizonAdaptiveWeighter {
     this.byHorizon[horizonKey].observe(modelName, asymLossPct);
   }
 
-  getWeightsForHorizon(horizonKey, useOrderFlow = true, useMarketBeta = false) {
+  getWeightsForHorizon(horizonKey, useOrderFlow = true, useMarketBeta = false, useBotStack = true) {
     const w = this.byHorizon[horizonKey] || this.byHorizon[this.horizonKeys[0]];
-    return w.getWeights(useOrderFlow, useMarketBeta);
+    return w.getWeights(useOrderFlow, useMarketBeta, useBotStack);
   }
 
-  getAllWeights(useOrderFlow = true, useMarketBeta = false) {
+  getAllWeights(useOrderFlow = true, useMarketBeta = false, useBotStack = true) {
     const out = {};
     for (const k of this.horizonKeys) {
-      out[k] = this.getWeightsForHorizon(k, useOrderFlow, useMarketBeta);
+      out[k] = this.getWeightsForHorizon(k, useOrderFlow, useMarketBeta, useBotStack);
     }
     return out;
   }
@@ -1086,7 +1088,7 @@ export function buildEnsembleForecast(
   const calibrator = calibrationCtx?.calibrator || null;
   const liveOfi = calibrationCtx?.liveOfi || null;
 
-  const MOMENTUM_MODELS = new Set(['BOCPD', 'OrderFlow', 'EMA+Vol', 'RegimeHMM']);
+  const MOMENTUM_MODELS = new Set(['BOCPD', 'OrderFlow', 'EMA+Vol', 'RegimeHMM', 'BotStack']);
   const REVERSION_MODELS = new Set(['OU-GARCH', 'AR(1)', 'MarketBeta']);
 
   for (const item of horizons) {
