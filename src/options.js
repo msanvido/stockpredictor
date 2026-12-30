@@ -13,6 +13,7 @@
  */
 
 const OPTIONS_CLIENT_CACHE = new Map(); // symbol -> { ts, data }
+const OPTIONS_SURFACE_CLIENT_CACHE = new Map(); // symbol -> { ts, raw }
 const CACHE_TTL_MS = 120_000;
 
 function normalPdf(x) {
@@ -33,12 +34,54 @@ function normalCdf(x) {
   return 0.5 * (1.0 + sign * y);
 }
 
-function bsPrice(isCall, spot, strike, tYears, iv, r = 0.045) {
+export function bsPrice(isCall, spot, strike, tYears, iv, r = 0.045) {
+  if (!(spot > 0) || !(strike > 0)) return 0;
+  if (!(tYears > 0) || !(iv > 0.005)) {
+    return isCall ? Math.max(0, spot - strike) : Math.max(0, strike - spot);
+  }
   const sqrtT = Math.sqrt(tYears);
   const d1 = (Math.log(spot / strike) + (r + 0.5 * iv * iv) * tYears) / (iv * sqrtT);
   const d2 = d1 - iv * sqrtT;
   const discK = strike * Math.exp(-r * tYears);
   return isCall ? spot * normalCdf(d1) - discK * normalCdf(d2) : discK * normalCdf(-d2) - spot * normalCdf(-d1);
+}
+
+/**
+ * Full Black-Scholes analytical Greeks for a European option.
+ * - delta: dV/dS
+ * - gamma: d^2V/dS^2
+ * - theta: daily time decay ($/calendar day)
+ * - vega: price sensitivity per +1% (+0.01) IV move
+ */
+export function bsGreeks(isCall, spot, strike, tYears, iv, r = 0.045) {
+  if (!(spot > 0) || !(strike > 0) || !(tYears > 0) || !(iv > 0.01)) {
+    const intrinsicDelta = isCall ? (spot >= strike ? 1 : 0) : (spot <= strike ? -1 : 0);
+    return {
+      price: isCall ? Math.max(0, spot - strike) : Math.max(0, strike - spot),
+      delta: intrinsicDelta,
+      gamma: 0,
+      theta: 0,
+      vega: 0,
+    };
+  }
+  const sqrtT = Math.sqrt(tYears);
+  const d1 = (Math.log(spot / strike) + (r + 0.5 * iv * iv) * tYears) / (iv * sqrtT);
+  const d2 = d1 - iv * sqrtT;
+  const pdfD1 = normalPdf(d1);
+  const discK = strike * Math.exp(-r * tYears);
+
+  const price = isCall
+    ? spot * normalCdf(d1) - discK * normalCdf(d2)
+    : discK * normalCdf(-d2) - spot * normalCdf(-d1);
+  const delta = isCall ? normalCdf(d1) : normalCdf(d1) - 1;
+  const gamma = pdfD1 / (spot * iv * sqrtT);
+  const vega = (spot * pdfD1 * sqrtT) / 100; // per +1% IV
+  const thetaAnnual = isCall
+    ? -(spot * pdfD1 * iv) / (2 * sqrtT) - r * discK * normalCdf(d2)
+    : -(spot * pdfD1 * iv) / (2 * sqrtT) + r * discK * normalCdf(-d2);
+  const theta = thetaAnnual / 365;
+
+  return { price, delta, gamma, theta, vega };
 }
 
 /**
@@ -321,5 +364,40 @@ export async function fetchOptionsAnalytics(symbol, fallbackSpot = null, realize
     }
   } catch {
     return { available: false, symbol: sym, gexRegime: 'NEUTRAL', volScale: 1.0, reversionBoost: 1.0, skewBias: 0 };
+  }
+}
+
+export async function fetchOptionsSurface(symbol) {
+  const sym = symbol.trim().toUpperCase();
+  const cached = OPTIONS_SURFACE_CLIENT_CACHE.get(sym);
+  if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
+    return cached.raw;
+  }
+
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
+
+  if (!isLocalHost) {
+    return { available: false, symbol: sym, expirations: [] };
+  }
+
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 9000);
+    try {
+      const resp = await fetch(`/api/options-surface?symbol=${encodeURIComponent(sym)}`, {
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const raw = await resp.json();
+      OPTIONS_SURFACE_CLIENT_CACHE.set(sym, { ts: Date.now(), raw });
+      return raw;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return { available: false, symbol: sym, expirations: [] };
   }
 }

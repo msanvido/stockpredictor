@@ -32,6 +32,7 @@ _CHART_CACHE = {}  # (sym, rng, interval, prepost) -> { ts, body }
 _EARNINGS_CAL_CACHE = {"ts": 0.0, "by_sym": {}}
 _SPLITS_CAL_CACHE = {"ts": 0.0, "by_sym": {}}
 _OPTIONS_CACHE = {}  # sym -> { ts, payload }
+_OPTIONS_SURFACE_CACHE = {}  # sym -> { ts, payload }
 _YF_SESSION = {"ts": 0.0, "crumb": None, "opener": None}
 
 
@@ -116,12 +117,17 @@ def _fetch_nasdaq_chart_fallback(symbol: str, interval: str = "5m"):
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-    "Accept": "application/json",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 
 def _fetch_json(url: str, timeout: float = 6.0):
-    req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+    headers = dict(BROWSER_HEADERS)
+    if "api.nasdaq.com" in url:
+        headers["Origin"] = "https://www.nasdaq.com"
+        headers["Referer"] = "https://www.nasdaq.com/"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
@@ -312,6 +318,9 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
             return
         if parsed.path == "/api/options":
             self.handle_options_proxy(parsed.query)
+            return
+        if parsed.path == "/api/options-surface":
+            self.handle_options_surface_proxy(parsed.query)
             return
         super().do_GET()
 
@@ -934,6 +943,284 @@ class StockPredictorHandler(SimpleHTTPRequestHandler):
         with _CACHE_LOCK:
             _OPTIONS_CACHE[symbol] = {"ts": now, "payload": payload}
         self._send_json(200, payload)
+
+    def handle_options_surface_proxy(self, query_string: str):
+        """Fetch multi-expiration options chain surface (up to ~12 expiries) for the Calm Options Surface."""
+        params = urllib.parse.parse_qs(query_string)
+        symbol = (params.get("symbol", [""])[0] or "").strip().upper()
+        if not symbol or not SYMBOL_RE.match(symbol):
+            self._send_json(400, {"error": "Invalid or missing ticker symbol"})
+            return
+
+        now = time.time()
+        with _CACHE_LOCK:
+            cached = _OPTIONS_SURFACE_CACHE.get(symbol)
+            if cached and (now - cached["ts"] < 300):
+                self._send_json(200, cached["payload"])
+                return
+
+        def _parse_num(v):
+            if v is None:
+                return 0.0
+            s = str(v).replace(",", "").replace("$", "").strip()
+            if not s or s == "--":
+                return 0.0
+            try:
+                return float(s)
+            except Exception:
+                return 0.0
+
+        def _parse_signed(v):
+            if v is None:
+                return None
+            s = str(v).replace(",", "").replace("$", "").strip()
+            if not s or s == "--":
+                return None
+            try:
+                return float(s)
+            except Exception:
+                return None
+
+        encoded_sym = urllib.parse.quote(symbol, safe="")
+
+        def _group_rows_by_exp(rows, spot_hint):
+            groups = {}
+            cur_label = None
+            cur_ts = None
+            for r in rows or []:
+                grp = (r.get("expirygroup") or "").strip()
+                if grp:
+                    cur_label = grp
+                    try:
+                        dt = datetime.datetime.strptime(grp, "%B %d, %Y").replace(
+                            hour=21, tzinfo=datetime.timezone.utc
+                        )
+                        cur_ts = int(dt.timestamp())
+                    except Exception:
+                        cur_ts = None
+                    if cur_ts and cur_ts not in groups:
+                        groups[cur_ts] = {"expirationDate": cur_ts, "label": cur_label, "calls": [], "puts": []}
+                    continue
+                if not cur_ts:
+                    continue
+                strike = _parse_num(r.get("strike"))
+                if strike <= 0:
+                    continue
+                if spot_hint and spot_hint > 0 and (strike < spot_hint * 0.62 or strike > spot_hint * 1.42):
+                    continue
+                g = groups[cur_ts]
+                g["calls"].append({
+                    "strike": strike,
+                    "last": _parse_num(r.get("c_Last")),
+                    "bid": _parse_num(r.get("c_Bid")),
+                    "ask": _parse_num(r.get("c_Ask")),
+                    "change": _parse_signed(r.get("c_Change")),
+                    "vol": int(_parse_num(r.get("c_Volume"))),
+                    "oi": int(_parse_num(r.get("c_Openinterest"))),
+                })
+                g["puts"].append({
+                    "strike": strike,
+                    "last": _parse_num(r.get("p_Last")),
+                    "bid": _parse_num(r.get("p_Bid")),
+                    "ask": _parse_num(r.get("p_Ask")),
+                    "change": _parse_signed(r.get("p_Change")),
+                    "vol": int(_parse_num(r.get("p_Volume"))),
+                    "oi": int(_parse_num(r.get("p_Openinterest"))),
+                })
+            return groups
+
+        # 1. Primary: Nasdaq option-chain across monthly date ranges in parallel
+        for asset_cls in ("stocks", "etf"):
+            try:
+                first = _fetch_json(
+                    f"https://api.nasdaq.com/api/quote/{encoded_sym}/option-chain?assetclass={asset_cls}&limit=250&money=at",
+                    timeout=6.0,
+                )
+                data0 = (first or {}).get("data") or {}
+                rows0 = (data0.get("table") or {}).get("rows") or []
+                if not rows0:
+                    continue
+
+                spot = None
+                lt = str(data0.get("lastTrade") or "")
+                m_spot = re.search(r"\$([0-9,]+\.?\d*)", lt)
+                if m_spot:
+                    spot = _parse_num(m_spot.group(1))
+
+                filters = ((data0.get("filterlist") or {}).get("fromdate") or {}).get("filter") or []
+                # Pick up to 8 month buckets spread across near-term weeklies to ~1y LEAPs
+                month_ranges = []
+                for f in filters:
+                    val = str(f.get("value") or "")
+                    if "|" in val:
+                        parts = val.split("|", 1)
+                        if len(parts) == 2 and parts[0] and parts[1]:
+                            month_ranges.append((parts[0], parts[1]))
+
+                selected_ranges = []
+                if len(month_ranges) <= 8:
+                    selected_ranges = month_ranges
+                else:
+                    # Keep first 4 near-term months + 4 evenly spaced longer-dated months
+                    selected_ranges = list(month_ranges[:4])
+                    rest = month_ranges[4:]
+                    idxs = sorted({int(round(i * (len(rest) - 1) / 3)) for i in range(4)})
+                    for idx in idxs:
+                        selected_ranges.append(rest[idx])
+
+                def fetch_range(rng_pair):
+                    f_d, t_d = rng_pair
+                    try:
+                        # Single-expiry month vs multi-expiry month
+                        lim = 500 if f_d != t_d else 200
+                        d = _fetch_json(
+                            f"https://api.nasdaq.com/api/quote/{encoded_sym}/option-chain"
+                            f"?assetclass={asset_cls}&limit={lim}&fromdate={f_d}&todate={t_d}",
+                            timeout=6.0,
+                        )
+                        return (((d or {}).get("data") or {}).get("table") or {}).get("rows") or []
+                    except Exception:
+                        return []
+
+                merged_groups = _group_rows_by_exp(rows0, spot)
+                if selected_ranges:
+                    with ThreadPoolExecutor(max_workers=3) as pool:
+                        for rows_batch in pool.map(fetch_range, selected_ranges):
+                            batch_groups = _group_rows_by_exp(rows_batch, spot)
+                            for ts_k, g in batch_groups.items():
+                                # Prefer the wider strike coverage from unfiltered range fetch
+                                prev = merged_groups.get(ts_k)
+                                if not prev or len(g["calls"]) > len(prev["calls"]):
+                                    merged_groups[ts_k] = g
+
+                # Sort expirations chronologically and pick up to 12 well-spaced expiries
+                valid_exps = [
+                    g for g in merged_groups.values()
+                    if g["expirationDate"] >= int(now) - 43200 and len(g["calls"]) >= 5
+                ]
+                valid_exps.sort(key=lambda g: g["expirationDate"])
+
+                if len(valid_exps) > 12:
+                    # Keep up to 5 near-term expirations + 7 evenly spaced further-out expirations
+                    chosen = valid_exps[:5]
+                    tail = valid_exps[5:]
+                    tail_idxs = sorted({int(round(i * (len(tail) - 1) / 6)) for i in range(7)})
+                    for idx in tail_idxs:
+                        chosen.append(tail[idx])
+                    valid_exps = chosen
+
+                if valid_exps:
+                    payload = {
+                        "symbol": symbol,
+                        "available": True,
+                        "source": "Nasdaq Options Surface",
+                        "spot": spot,
+                        "expirations": valid_exps,
+                        "fetchedAt": int(now * 1000),
+                    }
+                    with _CACHE_LOCK:
+                        _OPTIONS_SURFACE_CACHE[symbol] = {"ts": now, "payload": payload}
+                    self._send_json(200, payload)
+                    return
+            except Exception:
+                continue
+
+        # 2. Fallback: Yahoo v7 multi-expiration options chain via cookie+crumb
+        try:
+            with _YF_SEMAPHORE:
+                _pace_yf_request()
+                opener, crumb = _get_yf_opener_and_crumb(force_refresh=False)
+                q_crumb = urllib.parse.quote(crumb, safe="")
+                base_url = f"https://query2.finance.yahoo.com/v7/finance/options/{encoded_sym}?crumb={q_crumb}"
+                with opener.open(base_url, timeout=7.0) as resp:
+                    raw0 = json.loads(resp.read().decode("utf-8", errors="replace"))
+            chain0 = ((raw0 or {}).get("optionChain") or {}).get("result") or []
+            if chain0:
+                r0 = chain0[0]
+                quote = r0.get("quote") or {}
+                spot = quote.get("regularMarketPrice") or quote.get("postMarketPrice") or quote.get("preMarketPrice")
+                all_dates = [d for d in (r0.get("expirationDates") or []) if d >= int(now) - 43200]
+                if len(all_dates) > 10:
+                    chosen_dates = all_dates[:4]
+                    tail = all_dates[4:]
+                    idxs = sorted({int(round(i * (len(tail) - 1) / 5)) for i in range(6)})
+                    for idx in idxs:
+                        chosen_dates.append(tail[idx])
+                else:
+                    chosen_dates = all_dates
+
+                def _compact_yf(legs):
+                    out = []
+                    for c in legs or []:
+                        k = c.get("strike")
+                        if k is None:
+                            continue
+                        if spot and spot > 0 and (k < spot * 0.65 or k > spot * 1.38):
+                            continue
+                        out.append({
+                            "strike": k,
+                            "last": c.get("lastPrice") or 0,
+                            "bid": c.get("bid") or 0,
+                            "ask": c.get("ask") or 0,
+                            "change": c.get("change"),
+                            "vol": c.get("volume") or 0,
+                            "oi": c.get("openInterest") or 0,
+                        })
+                    return out
+
+                exps_out = []
+                first_opt = (r0.get("options") or [{}])[0]
+                first_exp = first_opt.get("expirationDate")
+                if first_exp:
+                    dt0 = datetime.datetime.fromtimestamp(int(first_exp), tz=datetime.timezone.utc)
+                    exps_out.append({
+                        "expirationDate": int(first_exp),
+                        "label": dt0.strftime("%B %d, %Y"),
+                        "calls": _compact_yf(first_opt.get("calls")),
+                        "puts": _compact_yf(first_opt.get("puts")),
+                    })
+
+                for d_ts in chosen_dates:
+                    if first_exp and int(d_ts) == int(first_exp):
+                        continue
+                    try:
+                        with _YF_SEMAPHORE:
+                            _pace_yf_request()
+                            u_d = f"https://query2.finance.yahoo.com/v7/finance/options/{encoded_sym}?date={int(d_ts)}&crumb={q_crumb}"
+                            with opener.open(u_d, timeout=6.0) as resp:
+                                rd = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        res_d = ((rd or {}).get("optionChain") or {}).get("result") or []
+                        if not res_d:
+                            continue
+                        opt_d = (res_d[0].get("options") or [{}])[0]
+                        dt_d = datetime.datetime.fromtimestamp(int(d_ts), tz=datetime.timezone.utc)
+                        exps_out.append({
+                            "expirationDate": int(d_ts),
+                            "label": dt_d.strftime("%B %d, %Y"),
+                            "calls": _compact_yf(opt_d.get("calls")),
+                            "puts": _compact_yf(opt_d.get("puts")),
+                        })
+                    except Exception:
+                        continue
+
+                exps_out.sort(key=lambda g: g["expirationDate"])
+                if exps_out:
+                    payload = {
+                        "symbol": symbol,
+                        "available": True,
+                        "source": "Yahoo Options Surface",
+                        "spot": spot,
+                        "expirations": exps_out,
+                        "fetchedAt": int(now * 1000),
+                    }
+                    with _CACHE_LOCK:
+                        _OPTIONS_SURFACE_CACHE[symbol] = {"ts": now, "payload": payload}
+                    self._send_json(200, payload)
+                    return
+        except Exception:
+            pass
+
+        self._send_json(200, {"symbol": symbol, "available": False, "expirations": []})
 
     def _send_json(self, status: int, payload: dict):
         body = json.dumps(payload).encode("utf-8")

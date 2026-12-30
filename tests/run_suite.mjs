@@ -39,7 +39,9 @@ import {
   extractMicrostructure1m,
   AdaptiveConformalCalibrator,
 } from '../src/calibration.js';
-import { analyzeOptionsChain } from '../src/options.js';
+import { analyzeOptionsChain, bsGreeks } from '../src/options.js';
+import { buildOptionsSurface, evaluateSelection } from '../src/options_surface.js';
+import { OPTIONS_FIELD_GUIDE, buildPickerPlaybook } from '../src/options_guide.js';
 import { LiveOrderBookClient } from '../src/orderbook.js';
 import { HELP_TOPICS, buildHorizonHelp } from '../src/help.js';
 import { TradingBotStackEngine, BotStackModel } from '../src/botstack.js';
@@ -313,6 +315,27 @@ async function runUnitTests() {
     'Options analyzer computes ATM IV, straddle Expected Move, Call Wall & Positive GEX pinning',
     `IV=${optAn.atmIvPct.toFixed(1)}%, GEX=+${optAn.netGexM.toFixed(1)}M (${optAn.gexRegime}), Move=±${optAn.expectedMovePct.toFixed(1)}%`
   );
+  const guideComplete =
+    OPTIONS_FIELD_GUIDE.length === 20 &&
+    OPTIONS_FIELD_GUIDE.every(
+      (c, i) =>
+        c.num === String(i + 1).padStart(2, '0') &&
+        c.title &&
+        c.pick &&
+        c.takeaway &&
+        c.read.length >= 2 &&
+        c.matters.length >= 3
+    );
+  const guidePlaybook = buildPickerPlaybook(optAn, null);
+  assert(
+    guideComplete &&
+      guidePlaybook.cards.length === 5 &&
+      guidePlaybook.cards.some((c) => c.label === 'Premium Bias' && c.action.includes('selling')) &&
+      guidePlaybook.cards.some((c) => c.label === 'Dealer Gamma' && c.action.includes('Range')) &&
+      guidePlaybook.cards.some((c) => c.label === 'Skew / Wing Pricing' && c.action.includes('Puts rich')),
+    'Options Field Guide defines all 20 concepts & picker playbook responds to VRP, GEX and skew',
+    `${OPTIONS_FIELD_GUIDE.length} concepts · ${guidePlaybook.cards.length} live picker cards`
+  );
 
   // 10. 2-Factor Market + Sector Beta + VIX Regime Model
   const ca2f = new CrossAssetModel();
@@ -573,6 +596,51 @@ async function runUnitTests() {
       pbPrompt.includes('EqualHighTarget'),
     'Playbook Backtest tracks Qualified Pullbacks / Equal-High hits / Skipped Knives, HTF BX histogram & LLM prompt',
     `qualified=${pbBt.qualified.tradeCount}, eqHighHits=${pbBt.qualified.targetHits}, knivesSkipped=${pbBt.fallingKnives.tradeCount}`
+  );
+
+  // 16. Black-Scholes Greeks + Calm Options Volatility Surface & Vertical Spread Payoff
+  const cG = bsGreeks(true, 187.42, 190, 57 / 365, 0.38);
+  const pG = bsGreeks(false, 187.42, 190, 57 / 365, 0.38);
+  assert(
+    Math.abs(cG.delta - pG.delta - 1.0) < 1e-6 &&
+      cG.vega > 0 &&
+      cG.gamma > 0 &&
+      cG.theta < 0 &&
+      pG.theta < 0,
+    'Black-Scholes Greeks satisfy call-put delta parity, positive vega/gamma & negative daily theta',
+    `callΔ=${cG.delta.toFixed(2)}, putΔ=${pG.delta.toFixed(2)}, θ=${cG.theta.toFixed(2)}, ν=${cG.vega.toFixed(2)}`
+  );
+
+  const synthSurface = buildOptionsSurface(null, {
+    symbol: 'NVDA',
+    spot: 187.42,
+    changePct: 1.84,
+    realizedVolPct: 36,
+    atmIvPct: 39,
+  });
+  const singlePut = evaluateSelection(synthSurface, { expIdx: 4, strikeIdx: 6 }, 'auto');
+  const callSpread = evaluateSelection(
+    synthSurface,
+    { expIdx: 5, longIdx: synthSurface.atmStrikeIdx + 1, shortIdx: synthSurface.atmStrikeIdx + 5 },
+    'auto'
+  );
+  const spreadCapped =
+    callSpread.payoffs[callSpread.payoffs.length - 1] > 0 &&
+    Math.abs(
+      callSpread.payoffs[callSpread.payoffs.length - 1] -
+        callSpread.payoffs[callSpread.payoffs.length - 2]
+    ) < 1e-6;
+  assert(
+    synthSurface.expirations.length === 12 &&
+      synthSurface.strikes.length >= 15 &&
+      singlePut.title.endsWith('put') &&
+      singlePut.delta < 0 &&
+      callSpread.isSpread &&
+      callSpread.title.includes('call spread') &&
+      callSpread.price > 0 &&
+      spreadCapped,
+    'Calm Options Surface builds 12-expiry matrix, single options & capped vertical spreads accurately',
+    `${singlePut.title} ($${singlePut.price.toFixed(2)}) | ${callSpread.title} ($${callSpread.price.toFixed(2)}, Δ=${callSpread.delta.toFixed(2)})`
   );
 }
 
@@ -1134,6 +1202,142 @@ async function runBrowserTests() {
         helpPopRes.closedAfter,
       'Contextual (i) help popover opens on horizon cards & scorecard models without side effects and closes cleanly',
       `${helpPopRes.totalInfoBtns} info icons`
+    );
+
+    // 11. Accessible 6-Tab Workspace & Calm Options Volatility Surface (Today / Change / Rich or cheap / Drag Spread)
+    const tabAndOptionsRes = await ev(`(async () => {
+      const tabs = [...document.querySelectorAll('#workspaceTablist [role="tab"]')].map(t => t.dataset.tab);
+      const initSelected = document.querySelector('#workspaceTablist [aria-selected="true"]')?.dataset.tab;
+      const optPanelHiddenBefore = document.getElementById('panel-options')?.getAttribute('hidden');
+
+      // Keyboard ArrowRight from Forecast -> Options
+      const fcTab = document.getElementById('tab-forecast');
+      fcTab.focus();
+      fcTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      await new Promise(r => setTimeout(r, 350));
+
+      const afterArrowTab = document.querySelector('#workspaceTablist [aria-selected="true"]')?.dataset.tab;
+      const optPanelHiddenAfter = document.getElementById('panel-options')?.hasAttribute('hidden');
+
+      // Wait briefly for surface cells to render
+      for (let i = 0; i < 30; i++) {
+        if (document.querySelectorAll('#calmOptionsSurfaceRoot .cos-cell').length > 20) break;
+        await new Promise(r => setTimeout(r, 150));
+      }
+
+      const cellCount = document.querySelectorAll('#calmOptionsSurfaceRoot .cos-cell').length;
+      const smileCols = document.querySelectorAll('#calmOptionsSurfaceRoot .cos-smile-col').length;
+      const payoffCols = document.querySelectorAll('#calmOptionsSurfaceRoot .cos-payoff-col').length;
+      const todaySub = document.getElementById('cosBigSub')?.textContent;
+      const todayVal = document.getElementById('cosBigVal')?.textContent;
+
+      // Switch to Change mode
+      document.querySelector('[data-cos-mode-btn="change"]')?.click();
+      const changeSub = document.getElementById('cosBigSub')?.textContent;
+      const changeVal = document.getElementById('cosBigVal')?.textContent;
+
+      // Switch to Rich or cheap mode
+      document.querySelector('[data-cos-mode-btn="rich"]')?.click();
+      const richSub = document.getElementById('cosBigSub')?.textContent;
+
+      // Back to Today and simulate horizontal drag across strikes on row 2 to build a vertical spread
+      document.querySelector('[data-cos-mode-btn="today"]')?.click();
+      const c1 = document.querySelector('.cos-cell[data-exp="2"][data-strike="11"]');
+      const c2 = document.querySelector('.cos-cell[data-exp="2"][data-strike="15"]');
+      c1?.dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+      c2?.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 60));
+
+      const spreadTitle = document.getElementById('cosFooterTitle')?.textContent;
+      const spreadCostLabel = document.getElementById('cosCostLabel')?.textContent;
+      const spreadCapsuleVisible = !document.getElementById('cosSpreadCapsule')?.hidden;
+      const clearBtnVisible = !document.getElementById('cosClearSpreadBtn')?.hidden;
+
+      // Clear spread
+      document.getElementById('cosClearSpreadBtn')?.click();
+      const afterClearTitle = document.getElementById('cosFooterTitle')?.textContent;
+
+      // Options Picking Field Guide: 20 cards, live playbook, category filter & expandable details
+      const guideCards = document.querySelectorAll('#optionsFieldGuideRoot .og-card').length;
+      const playbookCards = document.querySelectorAll('#optionsPickerPlaybook .og-pick-card').length;
+      document.querySelector('[data-og-filter="gamma"]')?.click();
+      const visibleGamma = [...document.querySelectorAll('#optionsFieldGuideRoot .og-card')].filter((c) => !c.hidden).length;
+      const gammaBtnActive = document.querySelector('[data-og-filter="gamma"]')?.classList.contains('active');
+      document.querySelector('[data-og-filter="all"]')?.click();
+      const visibleAll = [...document.querySelectorAll('#optionsFieldGuideRoot .og-card')].filter((c) => !c.hidden).length;
+      const firstGuideCard = document.querySelector('#optionsFieldGuideRoot .og-card');
+      if (firstGuideCard) firstGuideCard.open = true;
+      const guideExpanded = Boolean(firstGuideCard?.open && firstGuideCard.querySelector('.og-pick-rule'));
+
+      // Cycle remaining tabs (Quant, Strategies, News, Stat-Arb) and back to Forecast
+      for (const key of ['quant', 'strategies', 'news', 'statarb', 'forecast']) {
+        document.getElementById('tab-' + key)?.click();
+      }
+      await new Promise(r => setTimeout(r, 120));
+      const finalTab = document.querySelector('#workspaceTablist [aria-selected="true"]')?.dataset.tab;
+
+      return {
+        tabs,
+        initSelected,
+        optPanelHiddenBefore,
+        afterArrowTab,
+        optPanelHiddenAfter,
+        cellCount,
+        smileCols,
+        payoffCols,
+        todaySub,
+        todayVal,
+        changeSub,
+        changeVal,
+        richSub,
+        spreadTitle,
+        spreadCostLabel,
+        spreadCapsuleVisible,
+        clearBtnVisible,
+        afterClearTitle,
+        guideCards,
+        playbookCards,
+        visibleGamma,
+        gammaBtnActive,
+        visibleAll,
+        guideExpanded,
+        finalTab,
+      };
+    })()`);
+    assert(
+      JSON.stringify(tabAndOptionsRes.tabs) === JSON.stringify(['forecast', 'options', 'quant', 'strategies', 'news', 'statarb']) &&
+        tabAndOptionsRes.initSelected === 'forecast' &&
+        tabAndOptionsRes.optPanelHiddenBefore === 'until-found' &&
+        tabAndOptionsRes.afterArrowTab === 'options' &&
+        tabAndOptionsRes.optPanelHiddenAfter === false &&
+        tabAndOptionsRes.finalTab === 'forecast',
+      '6-tab workspace supports until-found panels, ArrowRight keyboard nav & clean tab cycling',
+      tabAndOptionsRes.tabs.join(' · ')
+    );
+    assert(
+      tabAndOptionsRes.cellCount >= 100 &&
+        tabAndOptionsRes.smileCols >= 10 &&
+        tabAndOptionsRes.payoffCols === tabAndOptionsRes.smileCols &&
+        tabAndOptionsRes.todaySub === 'implied' &&
+        tabAndOptionsRes.changeSub === 'points' &&
+        (tabAndOptionsRes.richSub?.includes('vs RV') || tabAndOptionsRes.richSub?.includes('near fair')) &&
+        tabAndOptionsRes.spreadTitle?.includes('spread') &&
+        tabAndOptionsRes.spreadCapsuleVisible &&
+        tabAndOptionsRes.clearBtnVisible &&
+        !tabAndOptionsRes.afterClearTitle?.includes('spread'),
+      'Calm Options Surface renders matrix, smile/payoff, Today/Change/Rich modes & drag-to-spread capsule',
+      `${tabAndOptionsRes.cellCount} cells | ${tabAndOptionsRes.todayVal} | ${tabAndOptionsRes.spreadTitle}`
+    );
+    assert(
+      tabAndOptionsRes.guideCards === 20 &&
+        tabAndOptionsRes.playbookCards === 5 &&
+        tabAndOptionsRes.visibleGamma === 5 &&
+        tabAndOptionsRes.gammaBtnActive &&
+        tabAndOptionsRes.visibleAll === 20 &&
+        tabAndOptionsRes.guideExpanded,
+      'Options Field Guide renders 20 concept cards, 5-card live picker playbook, category filters & expandable picker rules',
+      `${tabAndOptionsRes.guideCards} cards · ${tabAndOptionsRes.playbookCards} picker cards · gamma filter=${tabAndOptionsRes.visibleGamma}`
     );
 
     // Clear Saved Key removes key from localStorage cleanly

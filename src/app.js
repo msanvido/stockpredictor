@@ -38,7 +38,9 @@ import {
   extractMicrostructure1m,
   AdaptiveConformalCalibrator,
 } from './calibration.js?v=20261216a';
-import { fetchOptionsAnalytics } from './options.js?v=20261216a';
+import { fetchOptionsAnalytics, fetchOptionsSurface } from './options.js?v=20261229a';
+import { buildOptionsSurface, CalmOptionsSurfaceView } from './options_surface.js?v=20261229a';
+import { OptionsFieldGuideView } from './options_guide.js?v=20261230a';
 import {
   WS_PROVIDERS,
   loadWsConfig,
@@ -63,7 +65,7 @@ import {
   buildForecastPrompt,
   requestLlmForecast,
 } from './llm.js?v=20261220b';
-import { HELP_TOPICS, buildHorizonHelp } from './help.js?v=20261220b';
+import { HELP_TOPICS, buildHorizonHelp } from './help.js?v=20261230a';
 import { StockForecastChart } from './chart.js?v=20261220b';
 
 function escapeHtml(str) {
@@ -181,6 +183,9 @@ class StockPredictorApp {
     this.calibrator = new AdaptiveConformalCalibrator(HORIZON_KEYS);
     this.lastMicro1m = null;
     this.optionsData = null;
+    this.optionsSurfaceRaw = null;
+    this.optionsSurfaceSeq = 0;
+    this.activeTab = 'forecast';
     this.persistedState = null;
     this.persistedHistory = [];
     this.wsConfig = loadWsConfig();
@@ -220,8 +225,14 @@ class StockPredictorApp {
     this.lastWindowWinner = null;
 
     this.chart = new StockForecastChart(document.getElementById('forecastChart'));
+    this.optionsSurfaceView = new CalmOptionsSurfaceView(document.getElementById('calmOptionsSurfaceRoot'));
+    this.optionsGuideView = new OptionsFieldGuideView(
+      document.getElementById('optionsPickerPlaybook'),
+      document.getElementById('optionsFieldGuideRoot')
+    );
     this.activeHelpTrigger = null;
     this.bindUI();
+    this.bindWorkspaceTabs();
     this.bindEdgeAndWsUI();
     this.bindHelpPopovers();
     this.renderTickerPills();
@@ -846,6 +857,7 @@ class StockPredictorApp {
       this.oneMinCloseByTime = new Map(this.oneMinBars.map((b) => [b.time, b.close]));
       this.latestOneMinTime = this.oneMinBars.length ? this.oneMinBars[this.oneMinBars.length - 1].time : 0;
       this.optionsData = optionsData || null;
+      this.optionsSurfaceRaw = null;
       this.persistedState = persistedState || null;
       this.persistedHistory = Array.isArray(persistedHistory) ? persistedHistory : [];
       this.orderBook.connect(this.wsConfig, symbol);
@@ -892,7 +904,15 @@ class StockPredictorApp {
         data.source
       );
 
-      // Refresh Stat-Arb scanner strictly for the active stock (staggered slightly to avoid Yahoo burst 429s)
+      // Refresh Stat-Arb scanner & Calm Options Volatility Surface for the active stock
+      this.renderOptionsSurface();
+      if (this.activeTab === 'options') {
+        this.refreshOptionsSurface(false);
+      } else {
+        setTimeout(() => {
+          if (seq === this.loadSeq) this.refreshOptionsSurface(false);
+        }, 550);
+      }
       setTimeout(() => {
         if (seq === this.loadSeq) this.refreshStatArb(false);
       }, 250);
@@ -2737,6 +2757,24 @@ class StockPredictorApp {
       }
     }
 
+    if (headerEarn) {
+      headerEarn.title = 'Click to open News, Earnings & Corporate Actions tab';
+    }
+    const tabNewsPill = document.getElementById('tabNewsPill');
+    if (tabNewsPill) {
+      const totalEv = (allEvents?.length || 0) + (this.corporateActions?.length || 0);
+      const isUrgent =
+        (typeof this.daysToEarnings === 'number' && this.daysToEarnings >= -1 && this.daysToEarnings <= 1) ||
+        (this.lastEventPulse?.intensity || 0) > 0.25;
+      if (totalEv > 0 || isUrgent) {
+        tabNewsPill.hidden = false;
+        tabNewsPill.textContent = isUrgent && this.daysToEarnings === 0 ? 'EARN' : String(totalEv);
+        tabNewsPill.className = `tab-pill${isUrgent ? ' is-alert' : ''}`;
+      } else {
+        tabNewsPill.hidden = true;
+      }
+    }
+
     // Corporate Actions Summary Strip (Earnings · Dividends · Splits/Actions)
     if (corpStrip) {
       if (this.eventsUnavailable && !this.earningsDate && !this.dividendInfo && !this.corporateActions.length) {
@@ -3224,7 +3262,11 @@ class StockPredictorApp {
       }
     });
 
-    const triggerRun = () => {
+    const triggerRun = (fromTopbar = false) => {
+      if (fromTopbar && this.activeTab !== 'forecast') {
+        this.setActiveTab('forecast');
+        document.getElementById('llmPanel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
       if (!isLlmConfigured(this.llmConfig)) {
         openSetup(true);
         return;
@@ -3232,8 +3274,8 @@ class StockPredictorApp {
       this.runLlmPrediction();
     };
 
-    document.getElementById('askLlmBtn')?.addEventListener('click', triggerRun);
-    document.getElementById('llmRunBtn')?.addEventListener('click', triggerRun);
+    document.getElementById('askLlmBtn')?.addEventListener('click', () => triggerRun(true));
+    document.getElementById('llmRunBtn')?.addEventListener('click', () => triggerRun(false));
   }
 
   populateLlmDialogFields() {
@@ -4357,6 +4399,282 @@ class StockPredictorApp {
 
     // 5. L1 Order Book card
     this.updateOfiCardUI();
+
+    // 6. Options Tab Near-Term Summary Strip & Options Tab Pill
+    this.renderOptionsTabSummary(latestState);
+    if (this.activeTab === 'options' || this.optionsSurfaceView?.surface) {
+      this.renderOptionsSurface();
+    }
+  }
+
+  // =========================================================================
+  // ACCESSIBLE WORKSPACE TABS & CALM OPTIONS VOLATILITY SURFACE
+  // =========================================================================
+
+  bindWorkspaceTabs() {
+    const tablist = document.getElementById('workspaceTablist');
+    if (!tablist) return;
+    const tabs = [...tablist.querySelectorAll('[role="tab"][data-tab]')];
+    const panels = [...document.querySelectorAll('[role="tabpanel"][data-tab-panel]')];
+
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => {
+        this.setActiveTab(tab.dataset.tab, { focusTab: false });
+      });
+    }
+
+    // Keyboard navigation across tabs (ArrowLeft/Right, Home, End) works natively across all browsers
+    tablist.addEventListener('keydown', (e) => {
+      const idx = tabs.indexOf(document.activeElement);
+      if (idx < 0) return;
+      let nextIdx = null;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = tabs.length - 1;
+      if (nextIdx === null) return;
+      e.preventDefault();
+      this.setActiveTab(tabs[nextIdx].dataset.tab, { focusTab: true });
+    });
+
+    // Browser Find-in-Page (`hidden="until-found"`): auto-reveal matched panel's tab
+    for (const panel of panels) {
+      panel.addEventListener('beforematch', () => {
+        const key = panel.dataset.tabPanel;
+        if (key && key !== this.activeTab) {
+          this.setActiveTab(key, { focusTab: false });
+        }
+      });
+    }
+
+    // Scroll-fade fallback for browsers without CSS scroll-driven animations
+    if (typeof CSS !== 'undefined' && !CSS.supports('animation-timeline', 'scroll()') && tabs.length >= 2) {
+      const first = tabs[0];
+      const last = tabs[tabs.length - 1];
+      if (typeof IntersectionObserver !== 'undefined') {
+        const obs = new IntersectionObserver(
+          (entries) => {
+            for (const { target, intersectionRatio } of entries) {
+              tablist.classList.toggle(target === first ? 'more-start' : 'more-end', intersectionRatio < 1);
+            }
+          },
+          { root: tablist, threshold: 1, rootMargin: '1px' }
+        );
+        obs.observe(first);
+        obs.observe(last);
+      }
+    }
+
+    // Earnings pill shortcut in top header jumps directly to News & Events tab
+    document.getElementById('earningsBadge')?.addEventListener('click', () => {
+      this.setActiveTab('news');
+    });
+
+    // Refresh Options Surface button
+    document.getElementById('refreshOptionsSurfaceBtn')?.addEventListener('click', () => {
+      this.refreshOptionsSurface(true);
+    });
+
+    // Keep Calm Options spread capsule aligned on viewport resize
+    window.addEventListener('resize', () => {
+      if (this.activeTab === 'options') {
+        this.optionsSurfaceView?.updateVisuals();
+      }
+    });
+  }
+
+  setActiveTab(tabKey, { focusTab = false } = {}) {
+    const tablist = document.getElementById('workspaceTablist');
+    if (!tablist) return;
+    const tabs = [...tablist.querySelectorAll('[role="tab"][data-tab]')];
+    const panels = [...document.querySelectorAll('[role="tabpanel"][data-tab-panel]')];
+    const targetTab = tabs.find((t) => t.dataset.tab === tabKey);
+    if (!targetTab) return;
+
+    this.activeTab = tabKey;
+
+    for (const tab of tabs) {
+      const isSelected = tab === targetTab;
+      tab.setAttribute('aria-selected', String(isSelected));
+      tab.toggleAttribute('focusgroupstart', isSelected);
+      tab.tabIndex = isSelected ? 0 : -1;
+    }
+
+    for (const panel of panels) {
+      const isActive = panel.dataset.tabPanel === tabKey;
+      if (isActive) {
+        panel.removeAttribute('hidden');
+      } else {
+        panel.setAttribute('hidden', 'until-found');
+      }
+    }
+
+    if (focusTab) {
+      targetTab.focus();
+    }
+    try {
+      targetTab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    } catch {}
+
+    if (tabKey === 'forecast' && this.chart?.lastRenderState) {
+      requestAnimationFrame(() => {
+        if (this.chart?.lastRenderState) {
+          this.chart.render(this.chart.lastRenderState);
+        }
+      });
+    } else if (tabKey === 'options') {
+      if (!this.optionsSurfaceRaw || this.optionsSurfaceRaw.symbol !== this.activeTicker) {
+        this.refreshOptionsSurface(false);
+      }
+      requestAnimationFrame(() => {
+        this.renderOptionsSurface();
+        this.optionsSurfaceView?.updateVisuals();
+      });
+    }
+  }
+
+  async refreshOptionsSurface(forceRefresh = false) {
+    const sym = this.activeTicker;
+    const seq = ++this.optionsSurfaceSeq;
+    const btn = document.getElementById('refreshOptionsSurfaceBtn');
+    if (forceRefresh && btn) {
+      btn.disabled = true;
+    }
+    if (!this.optionsSurfaceView?.surface || this.optionsSurfaceView.surface.symbol !== sym) {
+      this.optionsSurfaceView?.setLoading(sym);
+    }
+
+    try {
+      const raw = await fetchOptionsSurface(sym);
+      if (seq !== this.optionsSurfaceSeq || sym !== this.activeTicker) return;
+      this.optionsSurfaceRaw = raw;
+      this.renderOptionsSurface();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  renderOptionsSurface() {
+    if (!this.optionsSurfaceView) return;
+    const lastBar = this.visibleBars[this.visibleBars.length - 1];
+    const firstBar = this.visibleBars[0];
+    const spot = this.liveQuote?.price || lastBar?.close || this.optionsData?.spot || null;
+    if (!spot) return;
+
+    const prevClose = this.liveQuote?.previousClose || firstBar?.open || spot;
+    const changePct = prevClose > 0 ? ((spot - prevClose) / prevClose) * 100 : 0;
+    const realizedVolPct = this.lastState?.predStd
+      ? this.lastState.predStd * Math.sqrt(252 * 78) * 100
+      : 34;
+
+    const surface = buildOptionsSurface(this.optionsSurfaceRaw, {
+      symbol: this.activeTicker,
+      spot,
+      changePct,
+      realizedVolPct,
+      atmIvPct: this.optionsData?.atmIvPct ?? null,
+    });
+    this.optionsSurfaceView.setSurface(surface);
+    this.optionsGuideView?.updatePlaybook(this.optionsData, surface);
+  }
+
+  renderOptionsTabSummary(latestState) {
+    const opt = this.optionsData;
+    const pill = document.getElementById('tabOptionsPill');
+    const expBadge = document.getElementById('optTabExpBadge');
+    const ivVal = document.getElementById('optTabIvVal');
+    const vrpBadge = document.getElementById('optTabVrpBadge');
+    const ivFoot = document.getElementById('optTabIvFoot');
+    const gexBadge = document.getElementById('optTabGexBadge');
+    const gexVal = document.getElementById('optTabGexVal');
+    const gexFoot = document.getElementById('optTabGexFoot');
+    const mpBadge = document.getElementById('optTabMaxPainBadge');
+    const wallsVal = document.getElementById('optTabWallsVal');
+    const wallsFoot = document.getElementById('optTabWallsFoot');
+    const skewBadge = document.getElementById('optTabSkewBadge');
+    const pcVal = document.getElementById('optTabPcVal');
+    const pcFoot = document.getElementById('optTabPcFoot');
+
+    if (opt?.available) {
+      const annVol = latestState ? latestState.predStd * Math.sqrt(252 * 78) * 100 : null;
+      const vrp = opt.atmIvPct != null && annVol != null ? opt.atmIvPct - annVol : opt.vrpPct;
+
+      if (pill && opt.atmIvPct != null) {
+        pill.hidden = false;
+        pill.textContent = `${opt.atmIvPct.toFixed(0)}% IV`;
+        pill.className = `tab-pill${opt.gexRegime === 'AMPLIFYING' ? ' is-alert' : opt.gexRegime === 'PINNING' ? ' is-up' : ''}`;
+      }
+      if (expBadge) {
+        expBadge.textContent = opt.expDateStr || 'Nearest';
+        expBadge.className = 'badge info';
+      }
+      if (ivVal) ivVal.textContent = opt.atmIvPct != null ? `${opt.atmIvPct.toFixed(1)}% IV` : 'Active';
+      if (vrpBadge) {
+        vrpBadge.textContent = vrp != null ? `VRP ${vrp >= 0 ? '+' : ''}${vrp.toFixed(1)}%` : 'VRP —';
+        vrpBadge.className = `badge ${vrp != null && vrp > 5 ? 'warn' : vrp != null && vrp < -3 ? 'up' : 'neutral'}`;
+      }
+      if (ivFoot) {
+        ivFoot.textContent = opt.expectedMovePct != null
+          ? `Expected move ±$${opt.expectedMoveDollar.toFixed(2)} (±${opt.expectedMovePct.toFixed(1)}%) · ${opt.dteDays}d`
+          : 'Nearest-expiry ATM straddle implied volatility';
+      }
+
+      const gexCls = opt.gexRegime === 'PINNING' ? 'up' : opt.gexRegime === 'AMPLIFYING' ? 'down' : 'neutral';
+      if (gexBadge) {
+        gexBadge.textContent = opt.gexRegime;
+        gexBadge.className = `badge ${gexCls}`;
+      }
+      if (gexVal) gexVal.textContent = `${opt.netGexM >= 0 ? '+' : ''}$${opt.netGexM.toFixed(1)}M / 1%`;
+      if (gexFoot) {
+        gexFoot.textContent = opt.gexRegime === 'PINNING'
+          ? 'Dealers net long gamma — rallies & dips tend to mean-revert'
+          : opt.gexRegime === 'AMPLIFYING'
+            ? 'Dealers net short gamma — directional moves can accelerate'
+            : 'Balanced dealer gamma positioning near spot';
+      }
+
+      if (mpBadge) mpBadge.textContent = opt.maxPain ? `MaxPain $${opt.maxPain}` : 'MaxPain —';
+      if (wallsVal) {
+        const cw = opt.callWall ? `CW $${opt.callWall}` : 'CW —';
+        const pw = opt.putWall ? `PW $${opt.putWall}` : 'PW —';
+        wallsVal.textContent = `${pw} · ${cw}`;
+      }
+      if (wallsFoot) wallsFoot.textContent = `ATM strike $${opt.atmStrike} · Highest call/put OI concentrations`;
+
+      if (skewBadge) {
+        skewBadge.textContent = opt.skewPct != null ? `Skew ${opt.skewPct >= 0 ? '+' : ''}${opt.skewPct.toFixed(1)}%` : 'Skew —';
+        skewBadge.className = `badge ${opt.skewPct != null && opt.skewPct > 4 ? 'warn' : 'neutral'}`;
+      }
+      if (pcVal) pcVal.textContent = opt.pcVolRatio != null ? `P/C ${opt.pcVolRatio.toFixed(2)}` : 'P/C —';
+      if (pcFoot) {
+        const volLine = (opt.totalCallVol || opt.totalPutVol)
+          ? `Calls ${opt.totalCallVol.toLocaleString()} · Puts ${opt.totalPutVol.toLocaleString()}`
+          : 'Put/Call volume & 25Δ wing skew';
+        pcFoot.textContent = volLine;
+      }
+    } else {
+      if (pill) pill.hidden = true;
+      if (expBadge) {
+        expBadge.textContent = 'Model Mode';
+        expBadge.className = 'badge neutral';
+      }
+      if (ivVal) ivVal.textContent = 'Model Surface';
+      if (vrpBadge) {
+        vrpBadge.textContent = 'VRP —';
+        vrpBadge.className = 'badge neutral';
+      }
+      if (ivFoot) ivFoot.textContent = 'Run local server.py for live Nasdaq/Yahoo options chains';
+      if (gexBadge) {
+        gexBadge.textContent = 'Neutral';
+        gexBadge.className = 'badge neutral';
+      }
+      if (gexVal) gexVal.textContent = '—';
+      if (mpBadge) mpBadge.textContent = 'MaxPain —';
+      if (wallsVal) wallsVal.textContent = '—';
+      if (skewBadge) skewBadge.textContent = 'Skew —';
+      if (pcVal) pcVal.textContent = '—';
+    }
+    this.optionsGuideView?.updatePlaybook(opt, this.optionsSurfaceView?.surface || null);
   }
 
   // =========================================================================

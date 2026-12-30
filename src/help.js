@@ -257,12 +257,26 @@ export const HELP_TOPICS = {
   },
 
   // === LIVE EDGE STRIP ===
+  calm_options_surface: {
+    title: 'Options Volatility Surface & Spread Explorer',
+    tag: 'Interactive IV Surface',
+    what: 'Visualizes Implied Volatility (Today), 1-day IV Change (points), and Rich-vs-Cheap pricing across up to 12 expirations and 21 strikes — with synchronized Term Structure, Volatility Smile, Expiration Payoff, and Black-Scholes Greeks.',
+    how: 'Fetches live multi-expiration option chains via /api/options-surface (falling back to a realized-vol calibrated Black-Scholes surface on static hosting), solves exact Black-Scholes IV, Delta, daily Theta, and Vega per 1% IV move for every tile, and compares IV against realized/fair baseline volatility.',
+    read: 'Hover any tile to inspect its Term Structure (right bars), Smile (bottom bars), and Payoff. Click a tile to pin a single option, or click and drag horizontally across a row to build a Vertical Spread (+ long / − short) and inspect net cost, combined Greeks, breakeven, and capped payoff.',
+  },
   options_gex: {
     title: 'Options IV, Expected Move & Dealer GEX',
     tag: 'Forward Options Market',
     what: 'Extracts forward-looking volatility, directional skew, and dealer hedging pressure from the live near-term options chain.',
     how: 'Fetches live near-expiry calls & puts via /api/options (Nasdaq + Yahoo fallback), solves Black-Scholes IV & Gamma per strike, computes 0.85× ATM Straddle Expected Move, Put/Call ratios, Max Pain, Call/Put Walls, and Net Dealer GEX = Σ(CallGamma·OI − PutGamma·OI)·100·S²·0.01.',
     read: 'Positive GEX (PINNING) suppresses breakouts and boosts OU-GARCH mean reversion; Negative GEX (AMPLIFYING) accelerates breakouts and boosts BOCPD/OrderFlow.',
+  },
+  options_field_guide: {
+    title: 'Options Picking Field Guide & Live Picker Playbook',
+    tag: 'Options Selection Playbook',
+    what: 'Turns the 20 core options concepts into practical rules for choosing expiry, strike, and long vs. short premium—then applies them to the active chain.',
+    how: 'The Live Picker Playbook reads active-chain VRP (IV vs RV), dealer gamma regime (PINNING/AMPLIFYING), 25Δ wing skew, ATM term-structure slope, expected move, and OI walls/max pain. The 20 expandable cards cover Expected Move, IV Crush, Dealer Hedging, Implied vs Realized Vol, Skew, IV Rank/Percentile, Term Structure, VRP, GEX, Gamma Squeeze, ±Gamma, Gamma Flip, Vanna, Charm, Theta Acceleration, Max Pain, Put-Call Ratio, OI Concentration, Call/Put Walls, and Gamma Scalping.',
+    read: 'Start with the Live Picker Playbook for regime-based rules of thumb, then filter or expand any concept card for its definition, picker rule, how to read it, and why it matters. Educational reference only—not financial advice.',
   },
   tod_micro1m: {
     title: 'Time-of-Day Seasonality & 1m Microstructure',

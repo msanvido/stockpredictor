@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=20261220b" />
+  <link rel="stylesheet" href="styles.css?v=20261229a" />
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
@@ -211,6 +211,67 @@
       </article>
     </section>
 
+    <div class="workspace-tabs" id="workspaceTabs">
+      <div class="workspace-tablist-bar">
+        <div
+          class="workspace-tablist"
+          id="workspaceTablist"
+          role="tablist"
+          focusgroup="tablist nomemory"
+          aria-label="Dashboard sections"
+        >
+          <button type="button" role="tab" id="tab-forecast" class="workspace-tab" data-tab="forecast" aria-selected="true" focusgroupstart>
+            <svg class="tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2 11.5L5.5 8L8.2 10L13.5 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              <circle cx="13.5" cy="4.5" r="1.5" fill="currentColor" />
+            </svg>
+            <span class="tab-label">Forecast</span>
+          </button>
+          <button type="button" role="tab" id="tab-options" class="workspace-tab" data-tab="options" aria-selected="false">
+            <svg class="tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2" y="2.5" width="3" height="3" rx="0.8" fill="currentColor" opacity="0.45" />
+              <rect x="6.5" y="2.5" width="3" height="3" rx="0.8" fill="currentColor" opacity="0.85" />
+              <rect x="11" y="2.5" width="3" height="3" rx="0.8" fill="currentColor" />
+              <rect x="2" y="6.8" width="3" height="3" rx="0.8" fill="currentColor" opacity="0.7" />
+              <rect x="6.5" y="6.8" width="3" height="3" rx="0.8" fill="currentColor" opacity="0.45" />
+              <rect x="11" y="6.8" width="3" height="3" rx="0.8" fill="currentColor" opacity="0.6" />
+              <path d="M2 13.5H14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <span class="tab-label">Options</span>
+            <span class="tab-pill" id="tabOptionsPill" hidden>—</span>
+          </button>
+          <button type="button" role="tab" id="tab-quant" class="workspace-tab" data-tab="quant" aria-selected="false">
+            <svg class="tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 12.5V6.5M6.2 12.5V3.5M9.8 12.5V8M13.5 12.5V5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+            <span class="tab-label">Quant</span>
+          </button>
+          <button type="button" role="tab" id="tab-strategies" class="workspace-tab" data-tab="strategies" aria-selected="false">
+            <svg class="tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3 4.5H13M3 8H9.5M3 11.5H11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+            <span class="tab-label">Strategies</span>
+          </button>
+          <button type="button" role="tab" id="tab-news" class="workspace-tab" data-tab="news" aria-selected="false">
+            <svg class="tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.2" y="3" width="11.6" height="10" rx="1.8" stroke="currentColor" stroke-width="1.5" />
+              <path d="M5 6.5H11M5 9.5H9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <span class="tab-label">News &amp; Events</span>
+            <span class="tab-pill" id="tabNewsPill" hidden>0</span>
+          </button>
+          <button type="button" role="tab" id="tab-statarb" class="workspace-tab" data-tab="statarb" aria-selected="false">
+            <svg class="tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 5.5L6 9L9.5 6L13.5 10.5M2.5 10.5L6 7L9.5 10L13.5 5.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="tab-label">Stat-Arb</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="workspace-panels">
+        <div role="tabpanel" id="panel-forecast" class="workspace-panel" data-tab-panel="forecast" aria-labelledby="tab-forecast">
+          <div class="tab-panel-inner">
     <section class="prediction-brief" aria-label="Active prediction call and past window winner">
       <article class="brief-card call-card">
         <div class="m-head">
@@ -326,6 +387,86 @@
       <div id="horizonCards" class="horizon-cards"></div>
     </section>
 
+    <section class="tables-grid">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>Model Accuracy Scorecard &amp; Adaptive Weights</h3>
+            <p class="panel-sub">Directional hit rate, asymmetric loss, and online Hedge weights</p>
+          </div>
+          <span id="totalScoredBadge" class="badge neutral">0 scored</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th id="weightColHeader">Weight (+15m)</th>
+                <th>+1m</th>
+                <th>+5m</th>
+                <th>+15m</th>
+                <th>+30m</th>
+                <th>+60m</th>
+                <th>Asym Loss</th>
+                <th>Skill</th>
+                <th>t-stat</th>
+                <th>Hit Rate</th>
+              </tr>
+            </thead>
+            <tbody id="scorecardBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>Live Prediction Ledger <button type="button" class="info-btn" data-help="live_ledger" aria-label="Explain Live Prediction Ledger">i</button></h3>
+            <p id="ledgerSubtitle" class="panel-sub">Active calls + most recently scored Ensemble outcomes</p>
+          </div>
+          <div class="ledger-controls">
+            <select id="ledgerModelSelect" class="ledger-model-select" aria-label="Filter prediction ledger by model">
+              <option value="Ensemble" selected>Ensemble</option>
+              <option value="BOCPD">BOCPD</option>
+              <option value="OrderFlow">OrderFlow</option>
+              <option value="OU-GARCH">OU-GARCH</option>
+              <option value="RegimeHMM">RegimeHMM</option>
+              <option value="MarketBeta">MarketBeta</option>
+              <option value="BotStack">BotStack (7-Ind)</option>
+              <option value="EMA+Vol">EMA+Vol</option>
+              <option value="AR(1)">AR(1)</option>
+              <option value="LLM">LLM (On-Demand)</option>
+              <option value="all">All Models</option>
+            </select>
+            <div class="horizon-pills ledger-pills" id="ledgerHorizonPills" role="group" aria-label="Filter prediction ledger by horizon">
+              <button type="button" class="hp-btn active" data-ledger-horizon="all" aria-pressed="true">All</button>
+              <button type="button" class="hp-btn" data-ledger-horizon="1m" aria-pressed="false">+1m</button>
+              <button type="button" class="hp-btn" data-ledger-horizon="5m" aria-pressed="false">+5m</button>
+              <button type="button" class="hp-btn" data-ledger-horizon="15m" aria-pressed="false">+15m</button>
+              <button type="button" class="hp-btn" data-ledger-horizon="30m" aria-pressed="false">+30m</button>
+              <button type="button" class="hp-btn" data-ledger-horizon="60m" aria-pressed="false">+60m</button>
+            </div>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Made → Target</th>
+                <th>Horizon</th>
+                <th>Entry</th>
+                <th>Predicted</th>
+                <th>Actual</th>
+                <th>Dir. Edge</th>
+                <th>Outcome</th>
+              </tr>
+            </thead>
+            <tbody id="ledgerBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section class="panel llm-panel" id="llmPanel" aria-label="On-demand LLM stock and catalyst forecast">
       <div class="panel-head">
         <div>
@@ -350,7 +491,97 @@
         </div>
       </div>
     </section>
+          </div>
+        </div>
 
+        <div role="tabpanel" id="panel-options" class="workspace-panel" data-tab-panel="options" aria-labelledby="tab-options" hidden="until-found">
+          <div class="tab-panel-inner">
+            <section class="panel calm-options-panel" id="calmOptionsPanel" aria-label="Calm Options Volatility Surface and Spread Explorer">
+              <div class="panel-head">
+                <div>
+                  <h3>Options Volatility Surface &amp; Spread Explorer <button type="button" class="info-btn" data-help="calm_options_surface" aria-label="Explain Calm Options Surface">i</button></h3>
+                  <p class="panel-sub">Calm visual IV heatmap across expirations &amp; strikes · Term structure, smile skew, click/drag vertical spreads &amp; live Greeks</p>
+                </div>
+                <div class="cos-panel-actions">
+                  <button type="button" id="refreshOptionsSurfaceBtn" class="btn ghost">
+                    <svg class="btn-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M2.75 8A5.25 5.25 0 1 1 4.3 11.7M2.75 8V4.75M2.75 8H6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span>Refresh Chain</span>
+                  </button>
+                </div>
+              </div>
+              <div id="calmOptionsSurfaceRoot" class="cos-root"></div>
+            </section>
+
+            <section aria-label="Near-term options structure and dealer gamma positioning">
+              <div class="section-heading">
+                <h3>Near-Term Dealer GEX &amp; Chain Positioning</h3>
+                <span class="section-sub">ATM Implied Volatility, Expected Move, Dealer Gamma (GEX), Put/Call Flow, and Key OI Magnet Strikes</span>
+              </div>
+              <div class="options-summary-strip" id="optionsSummaryStrip">
+                <article class="metric-box quant-box">
+                  <div class="m-head">
+                    <span class="m-label">ATM Implied Vol &amp; VRP</span>
+                    <span id="optTabExpBadge" class="badge neutral">—</span>
+                  </div>
+                  <div class="m-val-row">
+                    <span id="optTabIvVal" class="m-val sm-val">—</span>
+                    <span id="optTabVrpBadge" class="badge neutral">VRP —</span>
+                  </div>
+                  <div class="m-foot" id="optTabIvFoot">Straddle-implied expected move &amp; realized vol gap</div>
+                </article>
+
+                <article class="metric-box quant-box">
+                  <div class="m-head">
+                    <span class="m-label">Dealer Net GEX</span>
+                    <span id="optTabGexBadge" class="badge neutral">—</span>
+                  </div>
+                  <div class="m-val-row">
+                    <span id="optTabGexVal" class="m-val sm-val">—</span>
+                  </div>
+                  <div class="m-foot" id="optTabGexFoot">Positive GEX pins price · Negative GEX amplifies swings</div>
+                </article>
+
+                <article class="metric-box quant-box">
+                  <div class="m-head">
+                    <span class="m-label">OI Walls &amp; Max Pain</span>
+                    <span id="optTabMaxPainBadge" class="badge info">MaxPain —</span>
+                  </div>
+                  <div class="m-val-row">
+                    <span id="optTabWallsVal" class="m-val sm-val">—</span>
+                  </div>
+                  <div class="m-foot" id="optTabWallsFoot">Nearest expiry Call Wall (resistance) &amp; Put Wall (support)</div>
+                </article>
+
+                <article class="metric-box quant-box">
+                  <div class="m-head">
+                    <span class="m-label">Put / Call Flow &amp; Skew</span>
+                    <span id="optTabSkewBadge" class="badge neutral">Skew —</span>
+                  </div>
+                  <div class="m-val-row">
+                    <span id="optTabPcVal" class="m-val sm-val">—</span>
+                  </div>
+                  <div class="m-foot" id="optTabPcFoot">25Δ put-vs-call skew &amp; intraday options volume ratio</div>
+                </article>
+              </div>
+            </section>
+
+            <section class="panel options-guide-panel" id="optionsGuidePanel" aria-label="Options picking field guide and live picker playbook">
+              <div class="panel-head">
+                <div>
+                  <h3>Options Picking Field Guide <button type="button" class="info-btn" data-help="options_field_guide" aria-label="Explain Options Picking Field Guide">i</button></h3>
+                  <p class="panel-sub">Live picker playbook + 20 core concepts—expected move, IV crush, skew, term structure, VRP, dealer GEX, vanna, charm, theta, max pain, walls &amp; gamma scalping</p>
+                </div>
+              </div>
+              <div id="optionsPickerPlaybook" class="og-playbook"></div>
+              <div id="optionsFieldGuideRoot" class="og-root"></div>
+            </section>
+          </div>
+        </div>
+
+        <div role="tabpanel" id="panel-quant" class="workspace-panel" data-tab-panel="quant" aria-labelledby="tab-quant" hidden="until-found">
+          <div class="tab-panel-inner">
     <section aria-label="Quantitative risk, regime, and statistical significance diagnostics">
       <div class="section-heading">
         <h3>Quant Risk &amp; Edge Diagnostics</h3>
@@ -501,7 +732,11 @@
         </article>
       </div>
     </section>
+          </div>
+        </div>
 
+        <div role="tabpanel" id="panel-strategies" class="workspace-panel" data-tab-panel="strategies" aria-labelledby="tab-strategies" hidden="until-found">
+          <div class="tab-panel-inner">
     <section class="panel botstack-panel" id="botStackPanel" aria-label="7-Indicator Trading Bot Stack and Causal Backtest">
       <div class="panel-head">
         <div>
@@ -761,87 +996,11 @@
         </table>
       </div>
     </section>
-
-    <section class="tables-grid">
-      <div class="panel">
-        <div class="panel-head">
-          <div>
-            <h3>Model Accuracy Scorecard &amp; Adaptive Weights</h3>
-            <p class="panel-sub">Directional hit rate, asymmetric loss, and online Hedge weights</p>
-          </div>
-          <span id="totalScoredBadge" class="badge neutral">0 scored</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Model</th>
-                <th id="weightColHeader">Weight (+15m)</th>
-                <th>+1m</th>
-                <th>+5m</th>
-                <th>+15m</th>
-                <th>+30m</th>
-                <th>+60m</th>
-                <th>Asym Loss</th>
-                <th>Skill</th>
-                <th>t-stat</th>
-                <th>Hit Rate</th>
-              </tr>
-            </thead>
-            <tbody id="scorecardBody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <div>
-            <h3>Live Prediction Ledger <button type="button" class="info-btn" data-help="live_ledger" aria-label="Explain Live Prediction Ledger">i</button></h3>
-            <p id="ledgerSubtitle" class="panel-sub">Active calls + most recently scored Ensemble outcomes</p>
-          </div>
-          <div class="ledger-controls">
-            <select id="ledgerModelSelect" class="ledger-model-select" aria-label="Filter prediction ledger by model">
-              <option value="Ensemble" selected>Ensemble</option>
-              <option value="BOCPD">BOCPD</option>
-              <option value="OrderFlow">OrderFlow</option>
-              <option value="OU-GARCH">OU-GARCH</option>
-              <option value="RegimeHMM">RegimeHMM</option>
-              <option value="MarketBeta">MarketBeta</option>
-              <option value="BotStack">BotStack (7-Ind)</option>
-              <option value="EMA+Vol">EMA+Vol</option>
-              <option value="AR(1)">AR(1)</option>
-              <option value="LLM">LLM (On-Demand)</option>
-              <option value="all">All Models</option>
-            </select>
-            <div class="horizon-pills ledger-pills" id="ledgerHorizonPills" role="group" aria-label="Filter prediction ledger by horizon">
-              <button type="button" class="hp-btn active" data-ledger-horizon="all" aria-pressed="true">All</button>
-              <button type="button" class="hp-btn" data-ledger-horizon="1m" aria-pressed="false">+1m</button>
-              <button type="button" class="hp-btn" data-ledger-horizon="5m" aria-pressed="false">+5m</button>
-              <button type="button" class="hp-btn" data-ledger-horizon="15m" aria-pressed="false">+15m</button>
-              <button type="button" class="hp-btn" data-ledger-horizon="30m" aria-pressed="false">+30m</button>
-              <button type="button" class="hp-btn" data-ledger-horizon="60m" aria-pressed="false">+60m</button>
-            </div>
           </div>
         </div>
-        <div class="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Made → Target</th>
-                <th>Horizon</th>
-                <th>Entry</th>
-                <th>Predicted</th>
-                <th>Actual</th>
-                <th>Dir. Edge</th>
-                <th>Outcome</th>
-              </tr>
-            </thead>
-            <tbody id="ledgerBody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
 
+        <div role="tabpanel" id="panel-news" class="workspace-panel" data-tab-panel="news" aria-labelledby="tab-news" hidden="until-found">
+          <div class="tab-panel-inner">
     <section class="panel events-panel" aria-label="Company news, earnings, and catalyst simulator">
       <div class="panel-head">
         <div>
@@ -896,7 +1055,11 @@
         <div class="events-empty">Fetching company headlines, earnings &amp; corporate actions…</div>
       </div>
     </section>
+          </div>
+        </div>
 
+        <div role="tabpanel" id="panel-statarb" class="workspace-panel" data-tab-panel="statarb" aria-labelledby="tab-statarb" hidden="until-found">
+          <div class="tab-panel-inner">
     <section class="panel statarb-panel" aria-label="Statistical arbitrage and pairs dislocation scanner">
       <div class="panel-head">
         <div>
@@ -937,6 +1100,10 @@
         </table>
       </div>
     </section>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <dialog id="llmSetupDialog" class="llm-dialog" aria-labelledby="llmDialogTitle">
@@ -1107,6 +1274,6 @@
     </div>
   </div>
 
-  <script type="module" src="src/app.js?v=20261220b"></script>
+  <script type="module" src="src/app.js?v=20261230a"></script>
 </body>
 </html>
